@@ -35,12 +35,12 @@ def load_recall_config(path: Path) -> RecallRunConfig:
             "bundle_dir": resolve(benchmark["bundle_dir"]),
             "workspace_dir": resolve(benchmark["workspace_dir"]),
             "run_dir": resolve(benchmark["run_dir"]),
-            "app_settings": raw.get("app", {}),
-            "search_options": raw.get("search", {}),
+            "app": raw.get("app", {}),
+            "search": raw.get("search", {}),
             "query_expansion": raw.get("query_expansion"),
         }
     )
-    if int(config.search_options.get("top_k", 8)) < 5:
+    if config.search.top_k < 5:
         raise ValueError("search.top_k must be at least 5 for Recall@5")
     if config.mode == BenchmarkSearchMode.FAST:
         return config

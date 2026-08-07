@@ -7,21 +7,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
 
-from pydantic import BaseModel, JsonValue
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from pydantic import BaseModel
 
 from ..models import BenchmarkDocument
 from .control import ModelCallController, ModelCallLimitReached
 from .schemas import (
+    AppConfig,
     BenchmarkSearchMode,
     QueryExpansionConfig,
     RecallRunConfig,
     RetrievalOutcome,
     RetrievedChunk,
+    SearchConfig,
 )
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-
     from app.providers.base import Message, ModelSettings
     from app.providers.factory import FullCompleter
     from app.rag import VectorDatabase
@@ -44,24 +45,24 @@ class _ControlledCompleter:
 
     def __init__(
         self,
-        delegate: FullCompleter,
+        completer: FullCompleter,
         controller: ModelCallController,
         *,
         case_id: str,
         mode: BenchmarkSearchMode,
     ) -> None:
-        self._delegate = delegate
+        self._completer = completer
         self._controller = controller
         self._case_id = case_id
         self._mode = mode
 
     @property
     def model_name(self) -> str:
-        return self._delegate.model_name
+        return self._completer.model_name
 
     @property
     def provider_name(self) -> str:
-        return self._delegate.provider_name
+        return self._completer.provider_name
 
     async def complete_structured(
         self,
@@ -71,7 +72,7 @@ class _ControlledCompleter:
         schema: type[ResultModel],
     ) -> ResultModel:
         async def invoke() -> ResultModel:
-            return await self._delegate.complete_structured(
+            return await self._completer.complete_structured(
                 messages=messages,
                 model_settings=model_settings,
                 schema=schema,
@@ -92,7 +93,7 @@ class TadaAskRuntime:
         *,
         workspace_dir: Path,
         mode: BenchmarkSearchMode,
-        search_options: dict[str, JsonValue],
+        search: SearchConfig,
         session_factory: async_sessionmaker[AsyncSession],
         engine: AsyncEngine,
         vector_db: VectorDatabase,
@@ -104,7 +105,7 @@ class TadaAskRuntime:
     ) -> None:
         self._workspace_dir = workspace_dir
         self._mode = mode
-        self._search_options = search_options
+        self._search = search
         self._session_factory = session_factory
         self._engine = engine
         self._vector_db = vector_db
@@ -134,7 +135,7 @@ class TadaAskRuntime:
             if config.workspace_dir == DATA_ROOT:
                 raise ValueError("benchmark workspace must be below the RAG data root")
             shutil.rmtree(config.workspace_dir)
-        cls._prepare_environment(config.app_settings, config.workspace_dir)
+        cls._prepare_environment(config.app, config.workspace_dir)
 
         # App settings, SQLAlchemy and ChromaDB bind global state at import time.
         from app.core.config import settings
@@ -210,7 +211,7 @@ class TadaAskRuntime:
             completer = None
         else:
             model_calls = ModelCallController(
-                ledger_path=config.run_dir / "model-calls.jsonl",
+                log_path=config.run_dir / "model-calls.jsonl",
                 requests_per_minute=config.requests_per_minute,
                 max_calls_total=config.max_model_calls_total,
                 max_attempts=config.max_attempts,
@@ -222,7 +223,7 @@ class TadaAskRuntime:
         return cls(
             workspace_dir=config.workspace_dir,
             mode=config.mode,
-            search_options=config.search_options,
+            search=config.search,
             session_factory=async_session,
             engine=engine,
             vector_db=vector_db,
@@ -239,18 +240,11 @@ class TadaAskRuntime:
         return self._model_calls.total_attempts if self._model_calls is not None else 0
 
     @staticmethod
-    def _prepare_environment(
-        app_settings: dict[str, JsonValue], workspace_dir: Path
-    ) -> None:
+    def _prepare_environment(app: AppConfig, workspace_dir: Path) -> None:
         """Bind import-time App settings to benchmark-owned storage."""
-        for name, value in app_settings.items():
-            if isinstance(value, bool):
-                environment_value = str(value).lower()
-            elif isinstance(value, (dict, list)):
-                environment_value = json.dumps(value)
-            else:
-                environment_value = str(value)
-            os.environ[name.upper()] = environment_value
+        os.environ["CHUNK_SIZE_TOKENS"] = str(app.chunk_size_tokens)
+        os.environ["CHUNK_OVERLAP_TOKENS"] = str(app.chunk_overlap_tokens)
+        os.environ["CHUNK_WINDOW_TOKENS"] = str(app.chunk_window_tokens)
 
         os.environ["SQLITE_DATABASE_PATH"] = str(
             workspace_dir / "database" / "sqlite.db"
@@ -421,8 +415,12 @@ class TadaAskRuntime:
                 query=query,
                 sources=[self._source_ref],
                 options=HybridSearchOptions(
-                    **self._search_options,
                     mode=SearchMode(self._mode.value),
+                    top_k=self._search.top_k,
+                    rerank_enabled=self._search.rerank_enabled,
+                    fts_k=self._search.fts_k,
+                    vector_k=self._search.vector_k,
+                    rerank_k=self._search.rerank_k,
                 ),
                 # The App Fast branch never dereferences its completer argument.
                 completer=completer,

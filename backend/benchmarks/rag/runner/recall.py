@@ -1,4 +1,5 @@
 import sys
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,7 +13,6 @@ from .results import (
     load_checkpoints,
     score_retrieval,
     summarize_records,
-    write_summary,
 )
 from .schemas import RecallRunConfig, RetrievalRecord
 from .tadaask import RetrievalLimitReached
@@ -107,7 +107,10 @@ class RecallRunner:
                 "workspace_dir": str(self.config.workspace_dir),
             }
         )
-        write_summary(self.summary_path, summary)
+        self.summary_path.write_text(
+            json.dumps(summary, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
         return {**summary, "summary_path": str(self.summary_path)}
 
     def _select_cases(self) -> list[BenchmarkCase]:
@@ -130,7 +133,7 @@ async def run_recall(config_path: Path) -> dict[str, Any]:
     logger.add(sys.stderr, level="WARNING")
     config = load_recall_config(config_path)
 
-    # A fresh run must clear its call ledger before the adapter restores counters.
+    # A fresh run must clear its call log before the adapter restores counters.
     if not config.resume:
         for path in (
             config.run_dir / "recall.jsonl",

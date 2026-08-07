@@ -23,30 +23,19 @@ class ModelCallController:
     def __init__(
         self,
         *,
-        ledger_path: Path,
+        log_path: Path,
         requests_per_minute: int,
         max_calls_total: int | None,
         max_attempts: int,
         retry_base_seconds: float,
     ) -> None:
-        self._ledger_path = ledger_path
+        self._log_path = log_path
         self._minimum_interval = 60 / requests_per_minute
         self._max_calls_total = max_calls_total
         self._max_attempts = max_attempts
         self._retry_base_seconds = retry_base_seconds
         self._last_call_started_at: float | None = None
         self._total_attempts = 0
-
-        if ledger_path.is_file():
-            for record in self._read_ledger(ledger_path):
-                if record.status == "started":
-                    self._total_attempts += 1
-
-    @staticmethod
-    def _read_ledger(path: Path) -> list[ModelCallRecord]:
-        """Load the small model-call ledger used for resume accounting."""
-        with path.open("r", encoding="utf-8") as handle:
-            return [ModelCallRecord.model_validate_json(line) for line in handle]
 
     @property
     def total_attempts(self) -> int:
@@ -136,8 +125,8 @@ class ModelCallController:
         self._last_call_started_at = time.monotonic()
 
     def _append(self, record: ModelCallRecord) -> None:
-        self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._ledger_path.open("a", encoding="utf-8", newline="\n") as output:
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._log_path.open("a", encoding="utf-8", newline="\n") as output:
             output.write(record.model_dump_json(exclude_none=True) + "\n")
 
     @staticmethod

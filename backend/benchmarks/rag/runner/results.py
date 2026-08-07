@@ -1,4 +1,3 @@
-import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -73,11 +72,3 @@ def summarize_records(
             for k in RECALL_K
         }
     return {"modes": {mode.value: mode_summary}}
-
-
-def write_summary(path: Path, summary: dict[str, Any]) -> None:
-    """Write the aggregate result as the only human-facing JSON artifact."""
-    path.write_text(
-        json.dumps(summary, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )

@@ -3,7 +3,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, JsonValue, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 
 from ..models import QuestionType
 
@@ -23,6 +23,24 @@ class QueryExpansionConfig(BaseModel):
     api_key: SecretStr | None = Field(default=None, exclude=True)
 
 
+class AppConfig(BaseModel):
+    """TadaAsk indexing settings controlled by the benchmark."""
+
+    chunk_size_tokens: int = 1000
+    chunk_overlap_tokens: int = 150
+    chunk_window_tokens: int = 200
+
+
+class SearchConfig(BaseModel):
+    """Hybrid search settings applied to every benchmark case."""
+
+    top_k: int = 8
+    rerank_enabled: bool = True
+    fts_k: int = 30
+    vector_k: int = 20
+    rerank_k: int = 12
+
+
 class RecallRunConfig(BaseModel):
     """Operator-controlled configuration for one recall run."""
 
@@ -38,8 +56,8 @@ class RecallRunConfig(BaseModel):
     max_attempts: int = 3
     retry_base_seconds: float = 2.0
 
-    app_settings: dict[str, JsonValue] = Field(default_factory=dict)
-    search_options: dict[str, JsonValue] = Field(default_factory=dict)
+    app: AppConfig = Field(default_factory=AppConfig)
+    search: SearchConfig = Field(default_factory=SearchConfig)
     query_expansion: QueryExpansionConfig | None = None
 
 
@@ -77,7 +95,7 @@ class RetrievalRecord(BaseModel):
 
 
 class ModelCallRecord(BaseModel):
-    """One persistent event in the controlled structured-model call ledger."""
+    """One persistent event in the controlled structured-model call log."""
 
     case_id: str
     mode: BenchmarkSearchMode
