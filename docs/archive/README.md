@@ -10,3 +10,7 @@ Current records:
 - `backend/web-crawl-development-spec.md` — background material for the initial web-crawl design.
 - `frontend/ui-scope-constraints-draft.md` — early frontend scope and navigation draft.
 - `frontend/console-project-workflow.md` — implementation notes for an earlier Project console loop.
+- [Source and SourceItem lifecycle](backend/source-source-item-flow.md) — earlier ingestion and indexing flow.
+- [SSE contract](backend/sse-contract.md) — previous chat and job event formats.
+- [Console UI guidelines](frontend/console-ui-code-guidelines.md) — earlier styling conventions.
+- [Visitor Widget chat](frontend/visitor-widget-rag-chat.md) — original chat interaction design.
