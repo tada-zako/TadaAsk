@@ -266,6 +266,17 @@ class SourceCRUD:
         )
         return result.scalars().all()
 
+    async def get_source_item_metadata_by_source_id(
+        self, *, source_id: int
+    ) -> dict[str, dict | None]:
+        """按 item_key 返回数据源下全部数据项的元数据"""
+        result = await self.session.execute(
+            select(SourceItem.item_key, SourceItem.metadata_json).where(
+                SourceItem.source_id == source_id
+            )
+        )
+        return dict(result.all())
+
     async def list_source_items_not_in_item_keys(
         self, *, source_id: int, item_keys: set[str]
     ) -> Sequence[SourceItem]:

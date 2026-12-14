@@ -57,6 +57,7 @@ from app.core.exceptions import (
     SourceItemDownloadUnsupportedError,
 )
 from app.core.config import settings
+from app.services.sources.web_crawl import SourceRef
 
 
 # 相关配置
@@ -577,11 +578,18 @@ async def sync_web_crawl(
     创建 Web Crawl 同步任务
     """
     source_uid = source.uid
+    # 在请求内复制属性，后台任务不再依赖请求 Session 中的 ORM 对象
+    source_ref = SourceRef(
+        id=source.id,
+        uid=source.uid,
+        collection_name=source.collection_name,
+        source_type=source.source_type,
+    )
 
     async def run_web_crawl(_):
         """web crawl sync service 封装函数；兼容 job manager 调用"""
         async for event in web_crawl_sync_service.sync_source(
-            source_uid=source_uid,
+            source_ref=source_ref,
             config=config,
         ):
             yield event

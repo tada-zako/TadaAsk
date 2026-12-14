@@ -89,7 +89,7 @@ class WebCrawlSyncService:
     async def sync_source(
         self,
         *,
-        source_uid: str,
+        source_ref: SourceRef,
         config: WebCrawlConfig,
     ) -> AsyncIterable[RAGSyncEvent]:
         """
@@ -107,7 +107,8 @@ class WebCrawlSyncService:
         changed_source_item_uids: list[str] = []
         started_at = time.perf_counter()
 
-        source_ref = await self._load_web_crawl_source_ref(source_uid=source_uid)
+        if source_ref.source_type != SourceType.WEB_CRAWL:
+            raise ValueError("Source type does not support web crawl sync")
         crawl_log = logger.bind(source_uid=source_ref.uid)
         crawl_log.bind(
             event="rag.web_crawl.started",
@@ -712,33 +713,16 @@ class WebCrawlSyncService:
         """加载指定 source 的历史爬取元数据"""
         async with self.session_factory() as session:
             source_crud = SourceCRUD(session)
-            source_items = await source_crud.list_source_items_by_source_id(
-                source_id=source_ref.id,
-                limit=10_000,  # NOTE: 这里会一次性加载所有的 source_item
-                offset=0,
+            metadata_by_item_key = (
+                await source_crud.get_source_item_metadata_by_source_id(
+                    source_id=source_ref.id,
+                )
             )
 
-        # 将 source_item.metadata_json 转换为 item_key -> metadata 的字典
         return {
-            item.item_key: WebPageMetadata.from_dict(item.metadata_json)
-            for item in source_items
+            item_key: WebPageMetadata.from_dict(metadata)
+            for item_key, metadata in metadata_by_item_key.items()
         }
-
-    async def _load_web_crawl_source_ref(self, *, source_uid: str) -> SourceRef:
-        """加载 source 轻量引用，并确认类型为 Web Crawl。"""
-        async with self.session_factory() as session:
-            source_crud = SourceCRUD(session)
-            source = await source_crud.get_source_by_uid(source_uid=source_uid)
-            if not source:
-                raise ValueError(f"Source not found: {source_uid}")
-            if source.source_type != SourceType.WEB_CRAWL:
-                raise ValueError("Source type does not support web crawl sync")
-            return SourceRef(
-                id=source.id,
-                uid=source.uid,
-                collection_name=source.collection_name,
-                source_type=source.source_type,
-            )
 
     async def _update_checked_metadata(
         self,
