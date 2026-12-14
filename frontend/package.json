@@ -5,10 +5,10 @@
   "description": "TadaAsk admin console and visitor widget",
   "license": "MIT",
   "type": "module",
-  "packageManager": "pnpm@11.13.0",
+  "packageManager": "pnpm@11.13.1",
   "engines": {
     "node": ">=24.11.0 <25",
-    "pnpm": ">=11.13.0 <12"
+    "pnpm": ">=11.13.1 <12"
   },
   "scripts": {
     "dev": "vite",
