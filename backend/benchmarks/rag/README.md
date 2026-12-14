@@ -1,6 +1,6 @@
 # TadaAsk RAG Benchmark
 
-在 `backend/` 下执行以下命令。工具支持准备数据、静态校验和进程内检索评测。评测跳过不可回答的问题，衡量文档和证据召回率，不评价最终回答。
+TadaAsk 内置的 RAG 召回评测工具，支持数据准备、静态校验和进程内检索评测。以下命令均在 `backend/` 目录下执行。
 
 ## 本地校验
 
@@ -10,11 +10,10 @@ uv run --group benchmark python -m benchmarks.rag validate
 uv run --group benchmark pytest benchmarks/tests -m "not live"
 ```
 
-`validate` 默认检查仓库内的 [Smoke 数据](resources/smoke/)，无需下载公开数据或调用模型。后端默认测试目录不包含 `benchmarks/tests/`，需单独运行。
+- `validate` 默认校验内置的 [Smoke 数据集](resources/smoke/)，检查文档文件、证据引用和配置中预设的统计值，并输出汇总结果。此步骤不构建索引，也不调用模型。
+- `pytest` 运行 `benchmarks/tests/` 下的工具测试，排除标记为 `live` 的用例。后端应用默认只执行 `tests/` 下的测试，不会执行 `benchmarks` 内置的测试集，因此需要显式指定目录。
 
 ## 构建基准数据包
-
-`download` 会联网下载 [CMRC 2018](https://github.com/ymcui/cmrc2018)、[SQuAD 2.0](https://rajpurkar.github.io/SQuAD-explorer/) 和 [TechQA-RAG-Eval](https://huggingface.co/datasets/nvidia/TechQA-RAG-Eval)。`build` 将这些来源与人工用例组合到 `data/benchmarks/rag/bundles/v1/`。仅在确认替换现有数据包时使用 `build --overwrite`。
 
 ```sh
 uv run --group benchmark python -m benchmarks.rag download
@@ -22,13 +21,19 @@ uv run --group benchmark python -m benchmarks.rag build
 uv run --group benchmark python -m benchmarks.rag validate --bundle data/benchmarks/rag/bundles/v1 --config benchmarks/rag/resources/configs/baseline-v1.json
 ```
 
+- `download` 会联网下载 [CMRC 2018](https://github.com/ymcui/cmrc2018)、[SQuAD 2.0](https://rajpurkar.github.io/SQuAD-explorer/) 和 [TechQA-RAG-Eval](https://huggingface.co/datasets/nvidia/TechQA-RAG-Eval)。
+- `build` 将公开数据集与内置用例合并到 `data/benchmarks/rag/bundles/v1/`。仅在确认要替换现有数据包时使用 `build --overwrite`。
+- `validate` 通过 `--bundle` 指定新构建的数据包，并按 `--config` 指定的 Baseline v1 配置进行校验。
+
 ## 运行召回评测
 
-将 [recall.example.toml](recall.example.toml) 复制为同目录的 `recall.toml`，保留已有本地配置。相对路径以 `backend/` 为基准。不要提交凭据、下载数据或逐题记录。
+将 [recall.example.toml](recall.example.toml) 复制到同目录的 `recall.toml`，并修改相关配置。相对路径以 `backend/` 为基准。
 
-- 首次运行可选择 `fast`，用 `case_ids` 限定样本。运行会构建或复用索引，需要本地嵌入模型，启用重排时还需要重排模型。
-- `adaptive` 和 `full` 可能调用外部模型并产生费用。运行前确认授权，配置 `[query_expansion]` 和调用预算。
-- 修改 `[app]` 后，将 `rebuild_workspace` 设为 `true` 前先确认工作目录可删除。切换实验配置时使用独立的 `run_dir`，仅在继续同一实验时复用检查点。
+- 首次运行可选择 `fast`。评测会跳过不可回答的用例，`case_ids` 只限定参与评测的用例，不缩小索引范围。
+- 首次构建索引需要本地嵌入模型，启用重排时还需要重排模型。修改 `[app]` 后需重建索引，启用 `rebuild_workspace` 会删除并重建 `workspace_dir`，请先确认目录中没有需要保留的数据。
+- 不同实验使用独立的 `run_dir`，仅在继续同一实验时复用检查点。
+
+> **注意**：`adaptive` 和 `full` 可能调用外部模型并产生费用。运行前请确认授权，配置 `[query_expansion]` 和调用预算。
 
 ```sh
 uv run --group benchmark python -m benchmarks.rag recall --config benchmarks/rag/recall.toml
