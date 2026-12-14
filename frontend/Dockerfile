@@ -11,7 +11,7 @@ WORKDIR /app
 
 # 启用 pnpm
 RUN corepack enable \
-    && corepack prepare pnpm@11.13.0 --activate
+    && corepack prepare pnpm@11.13.1 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile

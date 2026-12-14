@@ -274,7 +274,7 @@ class RAGJobManager:
                     event_sequence=stored_event.sequence,
                 ).warning("RAG job subscriber dropped because queue is full")
                 async with self._lock:
-                    # 订阅者队列已满，静默丢弃事件
+                    # 订阅者队列已满，认为当前订阅者长时间未消费（不一定完全失联），移除该订阅者
                     job.subscribers.discard(queue)
 
     async def _clear_active_group(self, job: RAGJob) -> None:

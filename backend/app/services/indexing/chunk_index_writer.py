@@ -188,6 +188,8 @@ class DocumentChunkIndexWriter:
                     )
                 )
             await self.source_crud.bulk_insert_document_chunks(rows)
+            # 每批 SQL 写入后立即提交，避免写锁跨越向量库操作和下一批 embedding
+            await self.source_crud.session.commit()
             batch_log.debug("Document chunks stored")
 
             # 3.2.4 构建 vector 记录
@@ -222,6 +224,8 @@ class DocumentChunkIndexWriter:
         old_vector_ids = await self.source_crud.list_vector_ids_by_source_item_id(
             source_item_id=source_item.id
         )
+        # 查询结果已加载，先结束事务再访问向量库
+        await self.source_crud.session.commit()
 
         # 删除旧向量
         if old_vector_ids:
@@ -235,6 +239,8 @@ class DocumentChunkIndexWriter:
         await self.source_crud.delete_document_chunks_by_source_item_id(
             source_item_id=source_item.id
         )
+        # 清理事务独立提交，不让首批分词和 embedding 持有 SQLite 写锁
+        await self.source_crud.session.commit()
         if old_vector_ids:
             logger.bind(
                 old_vector_count=len(old_vector_ids),

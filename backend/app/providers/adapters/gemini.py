@@ -22,6 +22,7 @@ from ..base import (
     ThinkingLevel,
 )
 from app.core.constants import ChatMessageRole
+from ..structured_output import parse_structured_output
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -285,4 +286,4 @@ class GeminiModel:
         if not response.text:
             raise ValueError("LLM response does not contain text content.")
 
-        return schema.model_validate_json(response.text)
+        return parse_structured_output(response.text, schema)

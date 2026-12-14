@@ -42,6 +42,7 @@ class RAGRetrievalService:
         )
 
         messages: list[Message] = []
+        # 为单独传入改写器的当前问题预留预算，历史上下文不重复添加
         used = self.token_counter.count_message(user_query)
 
         # 上下文装入 compaction message
@@ -76,12 +77,6 @@ class RAGRetrievalService:
         for message in reversed(selected_recent):
             messages.append(Message(role=message.role, content=message.message))
 
-        messages.append(
-            Message(
-                role=ChatMessageRole.USER,
-                content=user_query,
-            )
-        )
         return messages
 
     def _resolve_anchor(self, metadata: dict | None) -> str | None:

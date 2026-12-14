@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from app.core.constants import ChatMessageRole
 
 from ..base import Message, ModelResponse, ModelSettings, StreamedResponse, TokenUsage
+from ..structured_output import parse_structured_output
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -28,8 +29,7 @@ class AnthropicStreamedResponse(StreamedResponse):
             input_tokens=getattr(raw_usage, "input_tokens", 0) or 0,
             cache_write_tokens=getattr(raw_usage, "cache_creation_input_tokens", 0)
             or 0,
-            cache_read_tokens=getattr(raw_usage, "cache_read_input_tokens", 0)
-            or 0,
+            cache_read_tokens=getattr(raw_usage, "cache_read_input_tokens", 0) or 0,
             output_tokens=getattr(raw_usage, "output_tokens", 0) or 0,
             reasoning_tokens=getattr(details, "thinking_tokens", 0) or 0,
             raw_usage=raw_usage,
@@ -45,10 +45,7 @@ class AnthropicStreamedResponse(StreamedResponse):
                 self._update_usage(event.usage)
                 continue
 
-            if (
-                event.type == "content_block_delta"
-                and event.delta.type == "text_delta"
-            ):
+            if event.type == "content_block_delta" and event.delta.type == "text_delta":
                 text = event.delta.text
                 self._text_buffer.append(text)
                 yield text
@@ -81,7 +78,9 @@ class AnthropicModel:
     def provider_name(self) -> str:
         return "anthropic"
 
-    def _map_messages(self, messages: list[Message]) -> tuple[str | None, list[dict[str, str]]]:
+    def _map_messages(
+        self, messages: list[Message]
+    ) -> tuple[str | None, list[dict[str, str]]]:
         """Anthropic 将 system prompt 放在顶层字段，其他角色保持原有顺序。"""
         system_messages: list[str] = []
         anthropic_messages: list[dict[str, str]] = []
@@ -239,4 +238,4 @@ class AnthropicModel:
         )
         if not content:
             raise ValueError("Anthropic response does not contain structured output.")
-        return schema.model_validate_json(content)
+        return parse_structured_output(content, schema)

@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from app.core.constants import ChatMessageRole
 
 from ...base import Message, ModelResponse, ModelSettings, StreamedResponse, TokenUsage
+from ...structured_output import parse_structured_output
 from .base import OpenAICompatibleModel
 
 
@@ -157,4 +158,4 @@ class StandardOpenAICompatibleModel(OpenAICompatibleModel):
         content = response.choices[0].message.content
         if not content:
             raise ValueError("LLM response does not contain content.")
-        return schema.model_validate_json(content)
+        return parse_structured_output(content, schema)
