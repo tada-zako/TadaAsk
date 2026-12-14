@@ -343,8 +343,7 @@ class SourceItemIndexingService:
                 ):
                     yield event
 
-                # 2.1 检查 pause 前提交事务，确保数据的完整性
-                await session.commit()
+                # 2.1 索引清理和各批次已提交，此时检查暂停不会持有索引写事务
                 await self._pause_checkpoint(source_item_id=source_item.id)
 
                 # 3. 胜利宣言
