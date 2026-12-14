@@ -48,9 +48,6 @@ class StandaloneQueryRewriter:
             ),
         ]
 
-        # 添加用户当前的查询作为最后一条消息
-        messages.append(Message(role=ChatMessageRole.USER, content=query))
-
         # 调用 completer 生成改写后的查询
         rewritten_query = await completer.complete_structured(
             messages=messages,
