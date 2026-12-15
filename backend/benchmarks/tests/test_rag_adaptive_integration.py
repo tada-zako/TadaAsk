@@ -4,7 +4,8 @@ from typing import Any
 import pytest
 
 from app.rag.query_expand import ExpandedQuery, QueryExpander
-from benchmarks.rag.runner import BenchmarkSearchMode, ModelCallController
+from benchmarks.rag.runner import BenchmarkSearchMode, ModelCallRecord
+from benchmarks.rag.runner.control import ModelCallController
 from benchmarks.rag.runner.tadaask import _ControlledCompleter
 
 
@@ -31,42 +32,44 @@ class FakeAppCompleter:
 
 
 @pytest.mark.asyncio
-async def test_query_expander_uses_controlled_completer_and_persistent_cache(
+async def test_query_expander_caches_queries_and_logs_only_actual_calls(
     tmp_path: Path,
 ) -> None:
-    ledger_path = tmp_path / "model-calls.jsonl"
+    log_path = tmp_path / "model-calls.jsonl"
     delegate = FakeAppCompleter()
     controller = ModelCallController(
-        ledger_path=ledger_path,
+        log_path=log_path,
         requests_per_minute=60000,
-        max_calls_per_batch=2,
         max_calls_total=2,
         max_attempts=1,
         retry_base_seconds=0,
     )
-    controller.begin_case("case-1", BenchmarkSearchMode.ADAPTIVE)
-    first = await QueryExpander(cache_enabled=False).expand_query(
-        "How is the response cached?",
-        completer=_ControlledCompleter(delegate, controller),
+    expander = QueryExpander(cache_enabled=True)
+    mode = BenchmarkSearchMode.ADAPTIVE
+    query = "How is the response cached?"
+    first = await expander.expand_query(
+        query,
+        completer=_ControlledCompleter(
+            delegate, controller, case_id="case-1", mode=mode
+        ),
     )
     assert first.keywords == ["cache"]
-    assert delegate.call_count == 1
-    assert controller.finish_case() == (1, 0)
+    assert delegate.call_count == controller.total_attempts == 1
 
-    resumed_delegate = FakeAppCompleter()
-    resumed_controller = ModelCallController(
-        ledger_path=ledger_path,
-        requests_per_minute=60000,
-        max_calls_per_batch=2,
-        max_calls_total=2,
-        max_attempts=1,
-        retry_base_seconds=0,
-    )
-    resumed_controller.begin_case("case-2", BenchmarkSearchMode.ADAPTIVE)
-    second = await QueryExpander(cache_enabled=False).expand_query(
-        "How is the response cached?",
-        completer=_ControlledCompleter(resumed_delegate, resumed_controller),
+    # 同一扩展器命中内存缓存时，不消耗第二个用例的模型调用预算
+    second = await expander.expand_query(
+        query,
+        completer=_ControlledCompleter(
+            delegate, controller, case_id="case-2", mode=mode
+        ),
     )
     assert second == first
-    assert resumed_delegate.call_count == 0
-    assert resumed_controller.finish_case() == (0, 1)
+    assert delegate.call_count == controller.total_attempts == 1
+    events = [
+        ModelCallRecord.model_validate_json(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(event.case_id, event.mode, event.status) for event in events] == [
+        ("case-1", mode, "started"),
+        ("case-1", mode, "succeeded"),
+    ]

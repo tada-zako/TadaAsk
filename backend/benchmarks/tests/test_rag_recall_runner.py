@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel
 
 from benchmarks.rag.models import (
     BenchmarkCase,
@@ -13,33 +13,42 @@ from benchmarks.rag.models import (
 )
 from benchmarks.rag.runner import (
     BenchmarkSearchMode,
-    ModelCallController,
-    ModelCallLimitReached,
+    ModelCallRecord,
     RecallRunConfig,
     RetrievalOutcome,
     RetrievedChunk,
 )
-from benchmarks.rag.runner.recall import RecallRunner, run_recall
+from benchmarks.rag.runner.config import load_recall_config
+from benchmarks.rag.runner.control import ModelCallController, ModelCallLimitReached
+from benchmarks.rag.runner.recall import RecallRunner
+from benchmarks.rag.runner.tadaask import RetrievalLimitReached
 
 
 class FakeRuntime:
-    def __init__(self) -> None:
+    model_call_attempts = 0
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = limit
         self.case_ids: list[str] = []
+        self.prepared = False
 
     async def prepare_corpus(
         self, *, bundle_dir: Path, documents: list[BenchmarkDocument]
     ) -> None:
-        return None
+        assert [document.id for document in documents] == ["doc-1"]
+        self.prepared = True
 
     async def retrieve(
         self,
         *,
         case_id: str,
         query: str,
-        mode: BenchmarkSearchMode,
-        search_options: dict[str, JsonValue],
     ) -> RetrievalOutcome:
+        if len(self.case_ids) == self.limit:
+            raise RetrievalLimitReached()
         self.case_ids.append(case_id)
+        if case_id == "case-1":
+            return RetrievalOutcome(chunks=[])
         return RetrievalOutcome(
             chunks=[
                 RetrievedChunk(
@@ -51,9 +60,6 @@ class FakeRuntime:
             ]
         )
 
-    async def close(self) -> None:
-        return None
-
 
 class StructuredResult(BaseModel):
     value: str
@@ -64,13 +70,10 @@ class RateLimitError(Exception):
 
 
 @pytest.mark.asyncio
-async def test_recall_runner_batches_resumes_and_rejects_changed_identity(
+async def test_recall_runner_resumes_and_scores_only_selected_cases(
     tmp_path: Path,
 ) -> None:
     bundle_dir = tmp_path / "bundle"
-    corpus_dir = bundle_dir / "corpus"
-    corpus_dir.mkdir(parents=True)
-    (corpus_dir / "doc.md").write_text("controlled evidence", encoding="utf-8")
     document = BenchmarkDocument(
         id="doc-1",
         dataset="test",
@@ -92,22 +95,15 @@ async def test_recall_runner_batches_resumes_and_rejects_changed_identity(
         )
         for index in range(2)
     ]
-    (bundle_dir / "documents.jsonl").write_text(
-        document.model_dump_json() + "\n", encoding="utf-8"
+    cases.append(
+        BenchmarkCase(
+            id="unknown",
+            dataset="test",
+            language=BenchmarkLanguage.EN,
+            question_type=QuestionType.UNANSWERABLE,
+            question="Unknown?",
+        )
     )
-    (bundle_dir / "cases.jsonl").write_text(
-        "\n".join(case.model_dump_json() for case in cases) + "\n",
-        encoding="utf-8",
-    )
-
-    runtimes: list[FakeRuntime] = []
-
-    async def create_runtime(
-        config: RecallRunConfig, controller: ModelCallController | None
-    ) -> FakeRuntime:
-        runtime = FakeRuntime()
-        runtimes.append(runtime)
-        return runtime
 
     config = RecallRunConfig(
         bundle_dir=bundle_dir,
@@ -115,48 +111,58 @@ async def test_recall_runner_batches_resumes_and_rejects_changed_identity(
         run_dir=tmp_path / "run",
         mode=BenchmarkSearchMode.FAST,
         resume=False,
-        batch_size=1,
-        search_options={"top_k": 5},
     )
-    first = await RecallRunner(
-        config=config,
-        cases=cases,
-        documents=[document],
-        runtime_factory=create_runtime,
-    ).run()
-    assert first["status"] == "partial"
-    assert first["completed_case_count"] == 1
 
-    resumed_config = config.model_copy(update={"resume": True})
-    second = await RecallRunner(
-        config=resumed_config,
-        cases=cases,
-        documents=[document],
-        runtime_factory=create_runtime,
-    ).run()
+    async def run(runtime: FakeRuntime, config: RecallRunConfig):
+        return await RecallRunner(
+            config=config, cases=cases, documents=[document], runtime=runtime
+        ).run()
+
+    first_runtime = FakeRuntime(limit=1)
+    first = await run(first_runtime, config)
+    assert first["status"] == "partial"
+    assert first["stopped_by_model_call_limit"]
+    assert first["completed_case_count"] == first["pending_case_count"] == 1
+    assert first["skipped_unanswerable_count"] == 1
+    assert first_runtime.case_ids == ["case-0"]
+    assert first_runtime.prepared
+
+    config.resume = True
+    resumed = FakeRuntime()
+    second = await run(resumed, config)
     assert second["status"] == "completed"
     assert second["completed_case_count"] == 2
-    assert [runtime.case_ids for runtime in runtimes] == [["case-0"], ["case-1"]]
+    assert resumed.case_ids == ["case-1"]
+    assert second["modes"]["fast"]["evidence_recall"]["@5"] == 0.5
 
-    changed_config = resumed_config.model_copy(update={"search_options": {"top_k": 6}})
-    with pytest.raises(ValueError, match="fingerprint changed"):
-        await RecallRunner(
-            config=changed_config,
-            cases=cases,
-            documents=[document],
-            runtime_factory=create_runtime,
-        ).run()
+    # 缩小范围时只汇总选中题目，恢复全部用例后仍可复用旧结果
+    config.case_ids = ["case-1"]
+    cached = FakeRuntime()
+    subset = await run(cached, config)
+    assert subset["status"] == "completed"
+    assert subset["completed_case_count"] == subset["target_case_count"] == 1
+    assert subset["pending_case_count"] == subset["skipped_unanswerable_count"] == 0
+    assert subset["modes"]["fast"]["case_count"] == 1
+    assert subset["modes"]["fast"]["document_recall"]["@1"] == 0
+    assert subset["modes"]["fast"]["evidence_recall"]["@5"] == 0
+    config.case_ids = []
+    assert await run(cached, config) == second
+    assert cached.case_ids == []
+    assert not cached.prepared
+
+    config.case_ids = ["missing"]
+    with pytest.raises(ValueError, match="unknown benchmark case ids"):
+        await run(cached, config)
 
 
 @pytest.mark.asyncio
-async def test_model_call_controller_retries_caches_and_enforces_total_limit(
+async def test_model_call_controller_retries_logs_and_enforces_total_limit(
     tmp_path: Path,
 ) -> None:
-    ledger_path = tmp_path / "model-calls.jsonl"
+    log_path = tmp_path / "model-calls.jsonl"
     controller = ModelCallController(
-        ledger_path=ledger_path,
+        log_path=log_path,
         requests_per_minute=60000,
-        max_calls_per_batch=2,
         max_calls_total=2,
         max_attempts=2,
         retry_base_seconds=0,
@@ -170,39 +176,27 @@ async def test_model_call_controller_retries_caches_and_enforces_total_limit(
             raise RateLimitError()
         return StructuredResult(value="ok")
 
-    controller.begin_case("case-1", BenchmarkSearchMode.ADAPTIVE)
-    result = await controller.execute(
-        request={"query": "one"}, schema=StructuredResult, invoke=invoke
-    )
+    mode = BenchmarkSearchMode.ADAPTIVE
+    result = await controller.execute(case_id="case-1", mode=mode, invoke=invoke)
     assert result.value == "ok"
-    assert controller.finish_case() == (2, 0)
-
-    resumed = ModelCallController(
-        ledger_path=ledger_path,
-        requests_per_minute=60000,
-        max_calls_per_batch=1,
-        max_calls_total=2,
-        max_attempts=1,
-        retry_base_seconds=0,
-    )
-    resumed.begin_case("case-2", BenchmarkSearchMode.ADAPTIVE)
-    cached = await resumed.execute(
-        request={"query": "one"}, schema=StructuredResult, invoke=invoke
-    )
-    assert cached.value == "ok"
-    assert resumed.finish_case() == (0, 1)
-
-    resumed.begin_case("case-3", BenchmarkSearchMode.ADAPTIVE)
+    assert controller.total_attempts == 2
     with pytest.raises(ModelCallLimitReached, match="total limit"):
-        await resumed.execute(
-            request={"query": "two"}, schema=StructuredResult, invoke=invoke
-        )
+        await controller.execute(case_id="case-2", mode=mode, invoke=invoke)
+    assert call_count == 2
+    events = [
+        ModelCallRecord.model_validate_json(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(event.attempt, event.status) for event in events] == [
+        (1, "started"),
+        (1, "failed"),
+        (2, "started"),
+        (2, "succeeded"),
+    ]
+    assert events[1].error == "RateLimitError:429"
 
 
-@pytest.mark.asyncio
-async def test_adaptive_preflight_rejects_invalid_api_key_environment_name(
-    tmp_path: Path,
-) -> None:
+def test_adaptive_preflight_rejects_missing_api_key(tmp_path: Path) -> None:
     config_path = tmp_path / "recall.toml"
     config_path.write_text(
         """[benchmark]
@@ -218,10 +212,10 @@ top_k = 5
 provider = "custom"
 model = "model"
 base_url = "http://127.0.0.1:8000"
-api_key_env = "not-an-env-name"
+api_key = ""
 """,
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="must name an environment variable"):
-        await run_recall(config_path)
+    with pytest.raises(ValueError, match="api_key is required"):
+        load_recall_config(config_path)

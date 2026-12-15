@@ -42,12 +42,20 @@ class RecallRunner:
     async def run(self) -> dict[str, Any]:
         """Execute one recoverable batch and write aggregate run state."""
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        target_cases = self._select_cases()
-        records = load_checkpoints(self.results_path, resume=self.config.resume)
-        completed_ids = {
-            record.case_id for record in records if record.mode == self.config.mode
+        selected = self._select_cases()
+        target_cases = {
+            case.id: case
+            for case in selected
+            if case.question_type != QuestionType.UNANSWERABLE
         }
-        pending_cases = [case for case in target_cases if case.id not in completed_ids]
+        # 保留完整检查点文件，仅统计当前模式和选中用例的最新结果
+        completed: dict[str, RetrievalRecord] = {}
+        for record in load_checkpoints(self.results_path, resume=self.config.resume):
+            if record.mode == self.config.mode and record.case_id in target_cases:
+                completed[record.case_id] = record
+        pending_cases = [
+            case for key, case in target_cases.items() if key not in completed
+        ]
         stopped_by_limit = False
         if pending_cases:
             await self.runtime.prepare_corpus(
@@ -84,23 +92,19 @@ class RecallRunner:
                 model_call_attempts=outcome.model_call_attempts,
             )
             append_checkpoint(self.results_path, record)
-            records.append(record)
-            completed_ids.add(case.id)
+            completed[case.id] = record
 
-        pending_count = len(target_cases) - len(completed_ids)
+        pending_count = len(target_cases) - len(completed)
         status = "completed" if pending_count == 0 else "partial"
 
-        summary = summarize_records(records, self.config.mode)
+        summary = summarize_records(list(completed.values()), self.config.mode)
         summary.update(
             {
                 "status": status,
                 "target_case_count": len(target_cases),
-                "completed_case_count": len(completed_ids),
+                "completed_case_count": len(completed),
                 "pending_case_count": pending_count,
-                "skipped_unanswerable_count": sum(
-                    case.question_type == QuestionType.UNANSWERABLE
-                    for case in self.cases
-                ),
+                "skipped_unanswerable_count": len(selected) - len(target_cases),
                 "model_call_attempts": self.runtime.model_call_attempts,
                 "stopped_by_model_call_limit": stopped_by_limit,
                 "results_path": str(self.results_path),
@@ -119,12 +123,8 @@ class RecallRunner:
             known_ids = {case.id for case in self.cases}
             if missing_ids := selected_ids.difference(known_ids):
                 raise ValueError(f"unknown benchmark case ids: {sorted(missing_ids)}")
-        return [
-            case
-            for case in self.cases
-            if case.question_type != QuestionType.UNANSWERABLE
-            and (not selected_ids or case.id in selected_ids)
-        ]
+            return [case for case in self.cases if case.id in selected_ids]
+        return self.cases
 
 
 async def run_recall(config_path: Path) -> dict[str, Any]:
@@ -133,7 +133,7 @@ async def run_recall(config_path: Path) -> dict[str, Any]:
     logger.add(sys.stderr, level="WARNING")
     config = load_recall_config(config_path)
 
-    # A fresh run must clear its call log before the adapter restores counters.
+    # 全新运行不复用之前的检查点和调用日志
     if not config.resume:
         for path in (
             config.run_dir / "recall.jsonl",
