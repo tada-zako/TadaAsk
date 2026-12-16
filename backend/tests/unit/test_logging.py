@@ -4,7 +4,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from app.core.config import PROJECT_ROOT, Settings, settings
+from app.core.config import PROJECT_ROOT, Settings
 from app.core.logging import complete_logging, configure_logging
 from app.db import config as db_config
 
@@ -77,7 +77,7 @@ async def test_logging_configuration_is_idempotent_and_intercepts_standard_logs(
             record["time"]["repr"].endswith("+00:00") for record in captured_records
         )
     finally:
-        configure_logging(settings)
+        configure_logging(Settings())
         await complete_logging()
 
 
@@ -96,7 +96,9 @@ def test_in_app_migration_keeps_application_logging(monkeypatch) -> None:
     monkeypatch.setattr(db_config, "Config", lambda _: alembic_config)
     monkeypatch.setattr(db_config.command, "upgrade", fake_upgrade)
 
-    db_config._run_alembic_upgrade()
+    connection = object()
+    db_config._run_alembic_upgrade(connection)
+    assert alembic_config.attributes["connection"] is connection
 
     assert alembic_config.attributes["configure_logger"] is False
     assert upgrade_call == (alembic_config, "head")
@@ -150,7 +152,7 @@ async def test_console_logging_keeps_core_context_and_accepts_custom_extra(
         assert "watchfiles noise" not in output
         assert "watchfiles warning" in output
     finally:
-        configure_logging(settings)
+        configure_logging(Settings())
         await complete_logging()
 
 
@@ -177,5 +179,5 @@ async def test_file_sink_failure_keeps_console_available(
         assert "File logging unavailable; console logging remains active" in output
         assert "Console fallback marker" in output
     finally:
-        configure_logging(settings)
+        configure_logging(Settings())
         await complete_logging()

@@ -106,8 +106,13 @@ def main() -> int:
     elif args.command == "validate":
         result = audit_bundle(args.bundle, args.config)
     else:
-        # Runner 会先设置隔离数据路径，再由 TadaAsk adapter 延迟导入 app。
+        import sys
+        from loguru import logger
         from .runner.recall import run_recall
+
+        # 仅命令行入口调整日志，嵌入式执行沿用调用方配置
+        logger.remove()
+        logger.add(sys.stderr, level="WARNING")
 
         result = asyncio.run(run_recall(args.config))
     print(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2))

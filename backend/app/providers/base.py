@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel
 
-from app.core.config import settings
+from app.core.config import Settings
 from app.core.constants import ChatMessageRole
 
 if TYPE_CHECKING:
@@ -179,6 +179,7 @@ class ModelSettings:
     def for_admin_chat(
         cls,
         *,
+        settings: Settings,
         profile: "ModelProfileRead",
         request: "AdminChatRequest | None" = None,
     ) -> "ModelSettings":
@@ -212,6 +213,7 @@ class ModelSettings:
     def for_visitor_chat(
         cls,
         *,
+        settings: Settings,
         profile: "ModelProfileRead",
         project_settings: "ProjectSettings",
     ) -> "ModelSettings":

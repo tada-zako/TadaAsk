@@ -54,10 +54,12 @@ async def collect_events(events) -> list[object]:
 
 @pytest.mark.asyncio
 async def test_chat_stream_creates_then_continues_session_and_persists_message_order(
+    app_settings,
     session_factory,
 ) -> None:
     registry = GenerationRegistry()
     service = ChatOrchestratorService(
+        settings=app_settings,
         session_factory=session_factory,
         context_builder=ContextBuilder(token_counter=FakeTokenCounter()),
         generation_registry=registry,
@@ -125,6 +127,7 @@ async def test_chat_stream_creates_then_continues_session_and_persists_message_o
 
 @pytest.mark.asyncio
 async def test_rag_plugin_snapshot_is_emitted_before_text_and_persisted(
+    app_settings,
     session_factory,
 ) -> None:
     snapshot = RAGSnapshot(query="question")
@@ -134,6 +137,7 @@ async def test_rag_plugin_snapshot_is_emitted_before_text_and_persisted(
             return RAGRetrievalResult(snapshot=snapshot, context_content="knowledge")
 
     service = ChatOrchestratorService(
+        settings=app_settings,
         session_factory=session_factory,
         context_builder=ContextBuilder(token_counter=FakeTokenCounter()),
         generation_registry=GenerationRegistry(),
@@ -159,10 +163,12 @@ async def test_rag_plugin_snapshot_is_emitted_before_text_and_persisted(
 
 @pytest.mark.asyncio
 async def test_chat_stream_surfaces_provider_failure_and_handles_empty_output(
+    app_settings,
     session_factory,
 ) -> None:
     registry = GenerationRegistry()
     service = ChatOrchestratorService(
+        settings=app_settings,
         session_factory=session_factory,
         context_builder=ContextBuilder(token_counter=FakeTokenCounter()),
         generation_registry=registry,
@@ -212,9 +218,12 @@ async def test_chat_stream_surfaces_provider_failure_and_handles_empty_output(
 
 
 @pytest.mark.asyncio
-async def test_user_cancellation_emits_cancelled_event(session_factory) -> None:
+async def test_user_cancellation_emits_cancelled_event(
+    app_settings, session_factory
+) -> None:
     registry = GenerationRegistry()
     service = ChatOrchestratorService(
+        settings=app_settings,
         session_factory=session_factory,
         context_builder=ContextBuilder(token_counter=FakeTokenCounter()),
         generation_registry=registry,
@@ -243,6 +252,7 @@ async def test_user_cancellation_emits_cancelled_event(session_factory) -> None:
 
 @pytest.mark.asyncio
 async def test_task_cancellation_is_reraised_without_cancelled_sse(
+    app_settings,
     session_factory,
 ) -> None:
     async with session_factory() as session:
@@ -258,6 +268,7 @@ async def test_task_cancellation_is_reraised_without_cancelled_sse(
 
     registry = GenerationRegistry()
     service = ChatOrchestratorService(
+        settings=app_settings,
         session_factory=session_factory,
         context_builder=ContextBuilder(token_counter=FakeTokenCounter()),
         generation_registry=registry,

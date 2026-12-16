@@ -4,6 +4,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from ...deps import (
+    SettingsDeps,
     APIKeyCipherDeps,
     ChatOrchestratorServiceDeps,
     RAGRetrievalServiceDeps,
@@ -79,28 +80,18 @@ async def get_admin_rag_completer(
     return completer_factory(provider_with_model=provider_with_model)
 
 
-def _build_admin_model_settings(
-    *,
-    chat_request: AdminRAGChatRequest,
-    provider_with_model: ProviderWithModelInternalRead,
-) -> ModelSettings:
-    """从 AdminRAGChatRequest 基础字段提取模型参数设置。"""
-    return ModelSettings.for_admin_chat(
-        profile=provider_with_model.model_profile,
-        request=chat_request,
-    )
-
-
 async def get_rag_model_settings(
+    settings: SettingsDeps,
     chat_request: Annotated[AdminRAGChatRequest, Depends(get_admin_rag_chat_request)],
     provider_with_model: Annotated[
         ProviderWithModelInternalRead, Depends(get_admin_rag_provider_with_model)
     ],
 ) -> ModelSettings:
     """从 AdminRAGChatRequest 的基础聊天字段中提取模型参数设置。"""
-    return _build_admin_model_settings(
-        chat_request=chat_request,
-        provider_with_model=provider_with_model,
+    return ModelSettings.for_admin_chat(
+        settings=settings,
+        request=chat_request,
+        profile=provider_with_model.model_profile,
     )
 
 

@@ -2,15 +2,16 @@ import asyncio
 
 from sqlalchemy import update
 
-from app.db.config import async_session, engine
+from app.core.config import Settings
+from app.db import Database
 from app.db.models import ModelProfile
 
 
-async def disable_all_model_profiles():
+async def disable_all_model_profiles(database: Database):
     """一次性将所有 model_profiles.is_enabled 设置为 False 的脚本"""
     print("正在连接数据库并准备更新 ModelProfile...")
 
-    async with async_session() as session:
+    async with database.session_factory() as session:
         async with session.begin():
             try:
                 stmt = (
@@ -32,10 +33,11 @@ async def disable_all_model_profiles():
 
 
 async def main():
+    database = Database(Settings().database_config())
     try:
-        await disable_all_model_profiles()
+        await disable_all_model_profiles(database)
     finally:
-        await engine.dispose()
+        await database.close()
         print("数据库连接已安全关闭。")
 
 

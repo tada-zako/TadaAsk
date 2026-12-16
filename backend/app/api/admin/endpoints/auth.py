@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer
 from loguru import logger
 
-from ...deps import AdminCRUDeps, SessionFactoryDeps
+from app.core.config import Settings
+from ...deps import SettingsDeps, AdminCRUDeps, SessionFactoryDeps
 from ...schemas import Token, TokenData
 from app.core.security import verify_password, create_access_token, decode_access_token
 from app.crud import AdminCRUD
@@ -18,12 +19,12 @@ router = APIRouter()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/admin/auth/login")
 
 
-def _decode_token_data(token: str) -> TokenData:
+def _decode_token_data(token: str, settings: Settings) -> TokenData:
     """解码 token 并返回解码后的 TokenData 对象"""
     credentials_exception = HTTPException(
         status_code=401, detail="Invalid authentication credentials"
     )
-    payload = decode_access_token(token)
+    payload = decode_access_token(token, settings=settings)
     if not payload:
         raise credentials_exception
 
@@ -35,13 +36,14 @@ def _decode_token_data(token: str) -> TokenData:
 
 async def get_current_admin(
     admin_crud: AdminCRUDeps,
+    settings: SettingsDeps,
     token: Annotated[str, Depends(oauth2_scheme)],
 ) -> Admin:
     """校验 Admin access token，并确认 token_version 仍然有效。"""
     credentials_exception = HTTPException(
         status_code=401, detail="Invalid authentication credentials"
     )
-    token_data = _decode_token_data(token)
+    token_data = _decode_token_data(token, settings)
     admin = await admin_crud.get_admin_by_username(username=token_data.username)
     if not admin or admin.token_version != token_data.token_version:
         raise credentials_exception
@@ -50,13 +52,14 @@ async def get_current_admin(
 
 async def get_current_admin_factory(
     session_factory: SessionFactoryDeps,
+    settings: SettingsDeps,
     token: Annotated[str, Depends(oauth2_scheme)],
 ) -> Admin:
     """长连接场景使用短事务完成 Admin token 校验。"""
     credentials_exception = HTTPException(
         status_code=401, detail="Invalid authentication credentials"
     )
-    token_data = _decode_token_data(token)
+    token_data = _decode_token_data(token, settings)
 
     # 通过即使创建的短连接 session，避免 session 在整个 request 周期内不关闭
     async with session_factory() as session:
@@ -97,12 +100,14 @@ async def authenticate_admin(
     description="Authenticate admin and return access token",
 )
 async def login(
+    settings: SettingsDeps,
     admin: Annotated[Admin, Depends(authenticate_admin)],
 ) -> Token:
     """管理员登录接口：验证用户名和密码，返回 JWT 访问令牌"""
     # 创建 JWT 访问令牌，包含用户名和 token_version
     access_token = create_access_token(
-        data={"username": admin.username, "token_version": admin.token_version}
+        settings=settings,
+        data={"username": admin.username, "token_version": admin.token_version},
     )
     logger.bind(
         event="auth.login.succeeded",

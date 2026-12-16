@@ -49,9 +49,12 @@ def provider(
     )
 
 
-def test_settings_factory_and_provider_factory_select_expected_adapters() -> None:
-    admin = ModelSettings.for_admin_chat(profile=profile())
+def test_settings_factory_and_provider_factory_select_expected_adapters(
+    app_settings,
+) -> None:
+    admin = ModelSettings.for_admin_chat(settings=app_settings, profile=profile())
     visitor = ModelSettings.for_visitor_chat(
+        settings=app_settings,
         profile=profile(),
         project_settings=SimpleNamespace(
             visitor_max_output_tokens=77,

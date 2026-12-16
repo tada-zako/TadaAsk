@@ -65,6 +65,9 @@ class FakeVectorDatabase:
             dict[str, tuple[np.ndarray, dict[str, Any]]],
         ] = {}
 
+    def close(self) -> None:
+        self.collections.clear()
+
     def create_collection(self, collection_name: str) -> None:
         self.collections.setdefault(collection_name, {})
 

@@ -8,18 +8,15 @@ import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 
-from app.core.config import settings
+from app.core.config import DatabaseConfig, Settings
+from app.db import Database
 from app.core.rate_limit import VisitorRateLimiter
 from app.core.security import ProviderAPIKeyCipher
-from app.db.fts import init_fts_tables
 from app.db.models import Base
 from app.ingestion.crawler import HTMLPageParser, WebCrawler
 from app.ingestion.parser import create_default_file_parser_factory
@@ -69,15 +66,13 @@ def pytest_collection_modifyitems(
             item.add_marker(skip_live)
 
 
-@pytest.fixture(autouse=True)
-def configure_test_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """测试使用独立 JWT 配置，不依赖开发者本地 .env 或 CI secrets"""
-    monkeypatch.setattr(
-        settings,
-        "jwt_secret_key",
-        "tadaask-test-only-jwt-secret-key",
+@pytest.fixture
+def app_settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        jwt_secret_key=Fernet.generate_key().decode(),
+        jwt_algorithm="HS256",
     )
-    monkeypatch.setattr(settings, "jwt_algorithm", "HS256")
 
 
 @pytest.fixture
@@ -106,32 +101,17 @@ def fake_token_counter() -> FakeTokenCounter:
 
 
 @pytest_asyncio.fixture
-async def test_engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
-    database_path = (tmp_path / "test.sqlite3").as_posix()
-    engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
-
-    @event.listens_for(engine.sync_engine, "connect")
-    def configure_sqlite(dbapi_connection, _connection_record) -> None:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
-
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-        await init_fts_tables(connection)
-
+async def session_factory(
+    tmp_path: Path,
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    database = Database(DatabaseConfig(path=tmp_path / "test.sqlite3"))
     try:
-        yield engine
+        async with database.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        await database.initialize_fts()
+        yield database.session_factory
     finally:
-        await engine.dispose()
-
-
-@pytest.fixture
-def session_factory(
-    test_engine: AsyncEngine,
-) -> async_sessionmaker[AsyncSession]:
-    return async_sessionmaker(test_engine, expire_on_commit=False)
+        await database.close()
 
 
 @pytest_asyncio.fixture
@@ -152,6 +132,7 @@ def file_storage(tmp_path: Path) -> LocalFileStorage:
 
 @pytest.fixture
 def runtime_overrides(
+    app_settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
     file_storage: LocalFileStorage,
     fake_embedding: FakeEmbeddingProvider,
@@ -223,6 +204,7 @@ def runtime_overrides(
         "hybrid_search_service": hybrid_search_service,
         "rag_retrieval_service": rag_retrieval_service,
         "chat_orchestrator_service": ChatOrchestratorService(
+            settings=app_settings,
             session_factory=session_factory,
             context_builder=context_builder,
             generation_registry=generation_registry,
@@ -249,10 +231,12 @@ def runtime_overrides(
 
 @pytest_asyncio.fixture
 async def app(
+    app_settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
     runtime_overrides: dict[str, object],
 ) -> AsyncIterator[FastAPI]:
     test_app = create_app(
+        app_settings=app_settings,
         session_factory=session_factory,
         initialize_runtime=False,
         state_overrides=runtime_overrides,

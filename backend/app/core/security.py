@@ -5,7 +5,7 @@ from pwdlib import PasswordHash
 from cryptography.fernet import MultiFernet, InvalidToken, Fernet
 
 from .exceptions import SecretKeyNotConfiguredError, SecretCryptoError
-from .config import settings
+from .config import Settings
 
 # TODO: 后续将用户 auth 相关实现封装到单独的类中
 # 密码哈希器
@@ -22,7 +22,9 @@ def get_password_hash(password: str) -> str:
     return password_hash.hash(password)
 
 
-def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
+def create_access_token(
+    data: dict, *, settings: Settings, expires_delta: timedelta | None = None
+) -> str:
     """创建 JWT 访问令牌"""
     to_encode = data.copy()
 
@@ -41,7 +43,7 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None) -> s
     return encoded_jwt
 
 
-def decode_access_token(token: str) -> dict | None:
+def decode_access_token(token: str, *, settings: Settings) -> dict | None:
     """解码 JWT 访问令牌：返回数据字典或 None（如果无效）"""
     try:
         payload = jwt.decode(

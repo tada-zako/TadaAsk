@@ -5,6 +5,7 @@ from fastapi.sse import ServerSentEvent, EventSourceResponse
 from loguru import logger
 
 from ...deps import (
+    SettingsDeps,
     VisitorRateLimiterDeps,
     APIKeyCipherDeps,
     ClientIPDeps,
@@ -24,7 +25,6 @@ from app.db.schemas import (
     ProviderRead,
     ModelProfileRead,
 )
-from app.core.config import settings
 from app.core.exceptions import VisitorRateLimitError
 from app.core.rate_limit import VisitorStreamLease
 from app.core.constants import ChatSessionType, SearchMode
@@ -172,6 +172,7 @@ async def get_visitor_completer(
 
 
 async def get_visitor_model_settings(
+    settings: SettingsDeps,
     project: VisitorStreamProjectDeps,
     provider_with_model: Annotated[
         ProviderWithModelInternalRead, Depends(get_visitor_provider_with_model)
@@ -179,6 +180,7 @@ async def get_visitor_model_settings(
 ) -> ModelSettings:
     """Visitor: 从 ProviderWithModelInternalRead 实例创建 ModelSettings 实例"""
     return ModelSettings.for_visitor_chat(
+        settings=settings,
         project_settings=project.project_settings,
         profile=provider_with_model.model_profile,
     )
@@ -259,6 +261,7 @@ async def enforce_visitor_project_rate_limit(
 
 
 async def enforce_visitor_chat_rate_limit(
+    settings: SettingsDeps,
     chat_request: Annotated[VisitorChatRequest, Depends(get_visitor_chat_request)],
     _rate_limit: Annotated[None, Depends(enforce_visitor_project_rate_limit)],
 ) -> None:

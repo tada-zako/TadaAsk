@@ -1,5 +1,5 @@
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from typing import Any, Mapping
 
@@ -10,7 +10,7 @@ from fastapi.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from loguru import logger
 
-from app.core.config import Settings, settings
+from app.core.config import Settings
 from app.core.logging import complete_logging, configure_logging
 from app.core.request_logging import (
     RequestLoggingMiddleware,
@@ -25,23 +25,14 @@ from app.core.security import (
 )
 from app.core.rate_limit import VisitorRateLimiter
 from app.crud import AdminCRUD, ModelProfileCRUD
-from app.db import (
-    async_session,
-    get_db,
-    get_session_factory,
-    init_db,
-    run_migrations,
-)
+from app.resources import AppResources, open_resources
 from app.db.schemas import AdminCreate
-from app.storage import FileStorage, file_storage_factory
 from app.ingestion.parser import (
     FileParserFactory,
     create_default_file_parser_factory,
 )
 from app.ingestion.crawler import WebCrawler, HTMLPageParser
 from app.rag import (
-    vector_db_factory,
-    VectorDatabase,
     TextSplitter,
     TokenAwareTextSplitter,
     embedding_provider_factory,
@@ -85,8 +76,8 @@ tada_ask_logo = """
 
 async def sync_admin_credentials(
     *,
-    session_factory: async_sessionmaker[AsyncSession] = async_session,
-    app_settings: Settings = settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    app_settings: Settings,
 ) -> None:
     """启动时创建或同步由 Settings 管理的单一管理员凭据。"""
     async with session_factory() as session:
@@ -146,8 +137,8 @@ async def sync_admin_credentials(
 
 async def sync_model_catalog(
     *,
-    session_factory: async_sessionmaker[AsyncSession] = async_session,
-    app_settings: Settings = settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    app_settings: Settings,
 ) -> None:
     """在应用启动时同步 provider/model_profile 模型目录。"""
     async with session_factory() as session:
@@ -164,41 +155,48 @@ async def sync_model_catalog(
 async def lifespan(
     app: FastAPI,
     *,
-    session_factory: async_sessionmaker[AsyncSession] = async_session,
-    app_settings: Settings = settings,
-    initialize_runtime: bool = True,
-    state_overrides: Mapping[str, Any] | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None,
+    app_settings: Settings,
+    initialize_runtime: bool,
+    state_overrides: Mapping[str, Any] | None,
 ):
-    """
-    FastAPI 生命周期管理器，
-    负责在应用启动时初始化数据库连接
-    """
     logger.info(tada_ask_logo)
-    logger.info("Application starting")
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(complete_logging)
+        if initialize_runtime:
+            resources = await stack.enter_async_context(
+                open_resources(
+                    app_settings.database_config(),
+                    app_settings.storage_config(),
+                    migrate=app_settings.database_auto_migrate,
+                )
+            )
+            app.state.resources = resources
+            app.state.session_factory = resources.database.session_factory
+            await _initialize_services(app, resources, app_settings)
+        else:
+            # 测试注入的会话工厂由调用者管理，不打开默认数据库或模型
+            if session_factory is None:
+                raise ValueError(
+                    "A session factory is required when runtime initialization is disabled"
+                )
+            app.state.session_factory = session_factory
 
-    if not initialize_runtime:
-        # NOTE: 测试环境只挂载显式注入的组件，避免初始化模型、向量库和外部目录。
-        # 该分支只服务于 tests 使用，避免全量初始化项目配置。
         for name, value in (state_overrides or {}).items():
             setattr(app.state, name, value)
-        logger.info("Application started without runtime initialization")
-        yield
+        # 后台任务先退出，再释放向量库和数据库连接
         job_manager = getattr(app.state, "rag_job_manager", None)
-        shutdown = getattr(job_manager, "shutdown", None)
-        if shutdown:
-            await shutdown()
+        if job_manager is not None:
+            stack.push_async_callback(job_manager.shutdown)
+        logger.info("Application started")
+        yield
         logger.info("Application stopping")
-        await complete_logging()
-        return
 
-    # ======= 系统重要配置挂载 =======
-    if app_settings.database_auto_migrate:
-        logger.info("Database migration started")
-        await run_migrations()
-        logger.info("Database migration completed")
 
-    await init_db()
-    # MVP：管理员凭据以启动配置为准，暂不提供运行时修改 API。
+async def _initialize_services(
+    app: FastAPI, resources: AppResources, app_settings: Settings
+) -> None:
+    session_factory = resources.database.session_factory
     await sync_admin_credentials(
         session_factory=session_factory,
         app_settings=app_settings,
@@ -220,10 +218,7 @@ async def lifespan(
     )
 
     # 挂载文件存储实例
-    file_storage: FileStorage = file_storage_factory(
-        storage_backend=app_settings.file_storage_backend,
-        base_path=app_settings.upload_folder_path,
-    )
+    file_storage = resources.file_storage
     app.state.file_storage = file_storage
 
     # 挂载文件解析器注册工厂
@@ -252,9 +247,7 @@ async def lifespan(
 
     # ======= 初始化 RAG 组件实例 =======
     # 挂载向量库实例
-    vector_db: VectorDatabase = vector_db_factory(
-        vector_store=app_settings.vector_store_perf
-    )
+    vector_db = resources.vector_db
     app.state.vector_db = vector_db
 
     # 创建 embedding tokenizer 实例
@@ -335,6 +328,7 @@ async def lifespan(
     app.state.rag_retrieval_service = rag_retrieval_service
 
     app.state.chat_orchestrator_service = ChatOrchestratorService(
+        settings=app_settings,
         session_factory=session_factory,
         context_builder=context_builder,
         generation_registry=generation_registry,
@@ -359,22 +353,6 @@ async def lifespan(
         vector_db=vector_db,
     )
     app.state.rag_job_manager = RAGJobManager()
-
-    for name, value in (state_overrides or {}).items():
-        setattr(app.state, name, value)
-
-    logger.info("========== SERVICE STARTED SUCCESSFULLY ==========")
-    yield  # 运行应用
-
-    # await drop_db()  # 应用关闭时清理数据库连接
-    # job manager 清理操作
-    logger.info("========== SERVICE STOPPING ==========")
-    job_manager = getattr(app.state, "rag_job_manager", None)
-    shutdown = getattr(job_manager, "shutdown", None)
-    if shutdown:
-        await shutdown()
-    logger.info("========== TADA BYE-BYE! ==========")
-    await complete_logging()
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -433,8 +411,8 @@ def _internal_server_error_response(
 
 def create_app(
     *,
-    session_factory: async_sessionmaker[AsyncSession] = async_session,
-    app_settings: Settings = settings,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    app_settings: Settings | None = None,
     initialize_runtime: bool = True,
     state_overrides: Mapping[str, Any] | None = None,
 ) -> FastAPI:
@@ -442,6 +420,12 @@ def create_app(
     创建 FastAPI 应用；
     测试可注入隔离 session 和轻量运行时组件。
     """
+    if initialize_runtime and session_factory is not None:
+        raise ValueError(
+            "Use initialize_runtime=False with an injected session factory"
+        )
+    if app_settings is None:
+        app_settings = Settings()
     configure_logging(app_settings)
 
     app = FastAPI(
@@ -455,6 +439,8 @@ def create_app(
         title="Tada Ask API",
     )
 
+    app.state.settings = app_settings
+
     # 未处理异常边界位于 CORS 内侧，使跨域前端也能读取安全的 500 响应。
     app.add_middleware(UnhandledExceptionMiddleware)
     # Admin 与 Widget 使用互斥的路径范围，避免响应头和信任策略相互叠加。
@@ -464,7 +450,7 @@ def create_app(
     )
     app.add_middleware(
         WidgetScopedCORSMiddleware,
-        session_factory=session_factory,
+        session_factory=lambda: app.state.session_factory(),
     )
     # 最后添加以包裹其他用户中间件，确保 CORS 预检和流式响应也具备请求日志。
     app.add_middleware(RequestLoggingMiddleware)
@@ -475,17 +461,6 @@ def create_app(
     app.include_router(admin.router, prefix="/admin", tags=["Admin"])
     app.include_router(visitor.router, prefix="/visitor", tags=["Visitor"])
     app.add_api_route("/", root, methods=["GET"])
-
-    if session_factory is not async_session:
-        # 测试环境手动覆盖数据库会话连接注入。
-        async def get_test_db():
-            async with session_factory() as session:
-                async with session.begin():
-                    yield session
-
-        # 路由已经绑定原依赖函数，因此通过 FastAPI override 切换测试数据库。
-        app.dependency_overrides[get_db] = get_test_db
-        app.dependency_overrides[get_session_factory] = lambda: session_factory
 
     return app
 

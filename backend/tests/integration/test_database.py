@@ -1,15 +1,11 @@
-import asyncio
-
 import pytest
-from alembic import command
-from alembic.config import Config
 from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import ChatMessageRole, ChatSessionType, SourceType
 from app.crud import ChatMessageCRUD, SourceCRUD
-from app.db import config as db_config
-from app.db.fts import init_fts_tables
+from app.db import Database
+from app.core.config import DatabaseConfig
 from app.db.models import ChatSession, DocumentChunk, Source, SourceItem
 
 
@@ -18,18 +14,12 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.asyncio
 async def test_alembic_upgrade_from_empty_sqlite_and_fts_initialization(
-    tmp_path, monkeypatch
+    tmp_path,
 ) -> None:
-    database_path = tmp_path / "migrated.sqlite3"
-    database_url = f"sqlite+aiosqlite:///{database_path.as_posix()}"
-    monkeypatch.setattr(db_config, "DATABASE_URL", database_url)
-    alembic_config = Config(str(db_config.ALEMBIC_INI_PATH))
-
-    await asyncio.to_thread(command.upgrade, alembic_config, "head")
-
-    engine = create_async_engine(database_url)
+    database = Database(DatabaseConfig(path=tmp_path / "migrated.sqlite3"))
     try:
-        async with engine.begin() as connection:
+        await database.migrate()
+        async with database.engine.begin() as connection:
             tables = {
                 row[0]
                 for row in (
@@ -45,14 +35,15 @@ async def test_alembic_upgrade_from_empty_sqlite_and_fts_initialization(
                 "chat_messages",
             } <= tables
 
-            await init_fts_tables(connection)
+        await database.initialize_fts()
+        async with database.engine.begin() as connection:
             await connection.execute(
                 text(
                     "SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'missing'"
                 )
             )
     finally:
-        await engine.dispose()
+        await database.close()
 
 
 @pytest.mark.asyncio
