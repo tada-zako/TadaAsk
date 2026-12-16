@@ -69,7 +69,7 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Install dependencies
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --group benchmark
 
       # 快速语法检查
       - name: Compile backend source
@@ -82,3 +82,9 @@ jobs:
       # 默认包含 unit 与 integration，显式排除需要外部凭据的 live 测试
       - name: Run backend tests
         run: uv run --no-sync pytest -m "not live" --cov=app --cov-report=term-missing -q
+
+      - name: Validate RAG benchmark smoke data
+        run: uv run --no-sync python -m benchmarks.rag validate
+
+      - name: Run offline RAG benchmark tests
+        run: uv run --no-sync pytest benchmarks/tests -m "not live" -q

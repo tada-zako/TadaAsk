@@ -1,0 +1,42 @@
+[benchmark]
+bundle_dir = "data/benchmarks/rag/bundles/v1"
+workspace_dir = "data/benchmarks/rag/workspaces/baseline-v1"
+# checkpoint、模型调用日志和汇总结果的输出目录。
+run_dir = "data/benchmarks/rag/runs/baseline-v1-fast"
+# 可选 fast、adaptive 或 full。
+mode = "fast"
+# 是否删除并重建 workspace_dir；修改 [app] 后需要启用。
+rebuild_workspace = false
+# 是否复用 recall.jsonl 中已完成的 case。
+resume = true
+# Adaptive/Full 的每分钟模型请求上限。
+requests_per_minute = 20
+# 当前执行进程允许的模型调用总次数，达到上限后停止继续处理 case。
+max_model_calls_total = 100
+# 单次模型调用的最大尝试次数。
+max_attempts = 3
+retry_base_seconds = 2.0
+# 空列表执行全部可回答 case；填写 ID 后只执行指定 case。
+case_ids = []
+
+# app 字段修改后需要设置 rebuild_workspace=true，否则已有索引不会变化。
+[app]
+chunk_size_tokens = 1000
+chunk_overlap_tokens = 150
+chunk_window_tokens = 200
+
+# HybridSearch 可选配置字段。
+[search]
+# 为计算 Recall@5，该值不能小于 5。
+top_k = 8
+rerank_enabled = true
+fts_k = 30
+vector_k = 20
+rerank_k = 12
+
+# Adaptive 和 Full 使用以下模型执行查询扩写。
+[query_expansion]
+provider = "google"
+model = "gemini-3.6-flash"
+base_url = "http://127.0.0.1:PORT"
+api_key = ""
