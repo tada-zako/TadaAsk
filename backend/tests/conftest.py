@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import (
 
 from app.core.config import DatabaseConfig, Settings
 from app.db import Database
+from app.core.logging import complete_logging
 from app.core.rate_limit import VisitorRateLimiter
 from app.core.security import ProviderAPIKeyCipher
 from app.db.models import Base
@@ -235,15 +236,17 @@ async def app(
     session_factory: async_sessionmaker[AsyncSession],
     runtime_overrides: dict[str, object],
 ) -> AsyncIterator[FastAPI]:
-    test_app = create_app(
-        app_settings=app_settings,
-        session_factory=session_factory,
-        initialize_runtime=False,
-        state_overrides=runtime_overrides,
-    )
-    async with test_app.router.lifespan_context(test_app):
+    # ASGITransport 不触发生产启动流程，由夹具管理轻量组件的生命周期
+    test_app = create_app(app_settings=app_settings)
+    test_app.state.session_factory = session_factory
+    for name, component in runtime_overrides.items():
+        setattr(test_app.state, name, component)
+    try:
         yield test_app
-    test_app.dependency_overrides.clear()
+    finally:
+        test_app.dependency_overrides.clear()
+        await test_app.state.rag_job_manager.shutdown()
+        await complete_logging()
 
 
 @pytest_asyncio.fixture

@@ -1,7 +1,5 @@
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import partial
-from typing import Any, Mapping
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -152,42 +150,23 @@ async def sync_model_catalog(
 
 
 @asynccontextmanager
-async def lifespan(
-    app: FastAPI,
-    *,
-    session_factory: async_sessionmaker[AsyncSession] | None,
-    app_settings: Settings,
-    initialize_runtime: bool,
-    state_overrides: Mapping[str, Any] | None,
-):
+async def lifespan(app: FastAPI):
     logger.info(tada_ask_logo)
+    settings: Settings = app.state.settings
     async with AsyncExitStack() as stack:
         stack.push_async_callback(complete_logging)
-        if initialize_runtime:
-            resources = await stack.enter_async_context(
-                open_resources(
-                    app_settings.database_config(),
-                    app_settings.storage_config(),
-                    migrate=app_settings.database_auto_migrate,
-                )
+        resources = await stack.enter_async_context(
+            open_resources(
+                settings.database_config(),
+                settings.storage_config(),
+                migrate=settings.database_auto_migrate,
             )
-            app.state.resources = resources
-            app.state.session_factory = resources.database.session_factory
-            await _initialize_services(app, resources, app_settings)
-        else:
-            # 测试注入的会话工厂由调用者管理，不打开默认数据库或模型
-            if session_factory is None:
-                raise ValueError(
-                    "A session factory is required when runtime initialization is disabled"
-                )
-            app.state.session_factory = session_factory
-
-        for name, value in (state_overrides or {}).items():
-            setattr(app.state, name, value)
+        )
+        app.state.resources = resources
+        app.state.session_factory = resources.database.session_factory
+        await _initialize_services(app, resources, settings)
         # 后台任务先退出，再释放向量库和数据库连接
-        job_manager = getattr(app.state, "rag_job_manager", None)
-        if job_manager is not None:
-            stack.push_async_callback(job_manager.shutdown)
+        stack.push_async_callback(app.state.rag_job_manager.shutdown)
         logger.info("Application started")
         yield
         logger.info("Application stopping")
@@ -409,36 +388,12 @@ def _internal_server_error_response(
     )
 
 
-def create_app(
-    *,
-    session_factory: async_sessionmaker[AsyncSession] | None = None,
-    app_settings: Settings | None = None,
-    initialize_runtime: bool = True,
-    state_overrides: Mapping[str, Any] | None = None,
-) -> FastAPI:
-    """
-    创建 FastAPI 应用；
-    测试可注入隔离 session 和轻量运行时组件。
-    """
-    if initialize_runtime and session_factory is not None:
-        raise ValueError(
-            "Use initialize_runtime=False with an injected session factory"
-        )
+def create_app(*, app_settings: Settings | None = None) -> FastAPI:
     if app_settings is None:
         app_settings = Settings()
     configure_logging(app_settings)
 
-    app = FastAPI(
-        lifespan=partial(
-            lifespan,
-            session_factory=session_factory,
-            app_settings=app_settings,
-            initialize_runtime=initialize_runtime,
-            state_overrides=state_overrides,
-        ),
-        title="Tada Ask API",
-    )
-
+    app = FastAPI(lifespan=lifespan, title="Tada Ask API")
     app.state.settings = app_settings
 
     # 未处理异常边界位于 CORS 内侧，使跨域前端也能读取安全的 500 响应。
@@ -448,6 +403,7 @@ def create_app(
         AdminScopedCORSMiddleware,
         allow_origins=app_settings.admin_cors_origins,
     )
+    # 注册时 lifespan 尚未开启，等请求到达后再从当前应用创建会话
     app.add_middleware(
         WidgetScopedCORSMiddleware,
         session_factory=lambda: app.state.session_factory(),

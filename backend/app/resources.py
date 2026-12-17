@@ -1,4 +1,5 @@
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
@@ -18,7 +19,7 @@ class AppResources:
 @asynccontextmanager
 async def open_resources(
     database: DatabaseConfig, storage: StorageConfig, *, migrate: bool
-) -> AsyncIterator[AppResources]:
+) -> AsyncGenerator[AppResources]:
     # 每创建一个资源就登记清理动作，后续初始化失败时也按逆序释放
     async with AsyncExitStack() as stack:
         db = Database(database)
@@ -30,5 +31,6 @@ async def open_resources(
             storage.file_backend, base_path=storage.upload_path
         )
         vectors = vector_db_factory(storage.vector_backend, path=storage.vector_path)
-        stack.callback(vectors.close)
+        # 最后一个 Chroma 客户端关闭时可能等待底层存储和后台线程退出
+        stack.push_async_callback(asyncio.to_thread, vectors.close)
         yield AppResources(db, files, vectors)
