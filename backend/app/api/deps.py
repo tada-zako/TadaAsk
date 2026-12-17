@@ -1,9 +1,9 @@
+from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Depends, Request, HTTPException, Path
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db import get_db, get_session_factory
 from app.db.models import Project, ChatSession
 from app.crud import (
     ProjectCRUD,
@@ -43,12 +43,30 @@ from app.services.chat import (
     ContextBuilder,
     GenerationRegistry,
 )
-from app.core.config import settings
+from app.core.config import Settings
 from app.core.security import ProviderAPIKeyCipher
 from app.core.rate_limit import VisitorRateLimiter
 
 
-# =========== 全局服务依赖注入接口 ============
+# =========== 应用实例依赖 ===========
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+SettingsDeps = Annotated[Settings, Depends(get_settings)]
+
+
+def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
+    return request.app.state.session_factory
+
+
+async def get_db(
+    factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
+) -> AsyncIterator[AsyncSession]:
+    async with factory.begin() as session:
+        yield session
+
+
 def get_visitor_rate_limiter(request: Request) -> VisitorRateLimiter:
     """返回全局挂载的 VisitorRateLimiter 实例"""
     return request.app.state.visitor_rate_limiter
@@ -175,7 +193,7 @@ async def get_model_profile_crud(session: "SessionDeps") -> ModelProfileCRUD:
 # =========== 工具函数封装依赖注入接口 ===========
 def get_client_ip(request: Request) -> str:
     """按配置读取代理传入的客户端 IP，否则使用直连地址。"""
-    if settings.visitor_trust_proxy_headers:
+    if get_settings(request).visitor_trust_proxy_headers:
         forwarded_for = request.headers.get("X-Forwarded-For")
         if forwarded_for:
             # 取第一个 IP

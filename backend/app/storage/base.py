@@ -44,7 +44,7 @@ class FileStorage(Protocol):
 class LocalFileStorage:
     """本地文件存储实现"""
 
-    def __init__(self, base_path: str):
+    def __init__(self, base_path: str | Path):
         self.base_path = Path(base_path).resolve()
 
         # 确保 base_path 存在

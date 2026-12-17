@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy.exc import IntegrityError
 
 from ...deps import (
+    SettingsDeps,
     SourceCRUDeps,
     SourceServiceDeps,
     SourceItemServiceDeps,
@@ -56,13 +57,10 @@ from app.core.exceptions import (
     SourceItemDeleteConflictError,
     SourceItemDownloadUnsupportedError,
 )
-from app.core.config import settings
 from app.services.sources.web_crawl import SourceRef
 
 
 # 相关配置
-MAX_FILE_SIZE = settings.max_file_size  # 最大文件大小
-MAX_FILE_COUNT = settings.max_file_count  # 最大文件数量
 MAX_INGEST_SOURCE_ITEMS = 10  # 每次 ingest 的最大数据项数量
 
 
@@ -72,7 +70,7 @@ router = APIRouter()
 # ===============================
 # 依赖函数
 # ===============================
-def valid_files(files: list[UploadFile]) -> list[UploadFile]:
+def valid_files(settings: SettingsDeps, files: list[UploadFile]) -> list[UploadFile]:
     """
     验证上传的文件列表，过滤掉不合法的文件并返回合法文件列表
     验证策略：
@@ -99,19 +97,19 @@ def valid_files(files: list[UploadFile]) -> list[UploadFile]:
 
         # 3. 校验文件大小
         file_size = file.size or 0
-        if file_size > MAX_FILE_SIZE:
+        if file_size > settings.max_file_size:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File '{file.filename}' exceeds the maximum allowed size of {MAX_FILE_SIZE} bytes",
+                detail=f"File '{file.filename}' exceeds the maximum allowed size of {settings.max_file_size} bytes",
             )
 
         validated_files.append(file)
 
     # 4. 校验文件数量
-    if len(validated_files) > MAX_FILE_COUNT:
+    if len(validated_files) > settings.max_file_count:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Number of uploaded files exceeds the maximum allowed count of {MAX_FILE_COUNT}",
+            detail=f"Number of uploaded files exceeds the maximum allowed count of {settings.max_file_count}",
         )
 
     # 5. 如果没有合法文件，抛出异常

@@ -3,7 +3,7 @@ from typing import Literal, cast
 import pathlib
 from loguru import logger
 
-from pydantic import model_validator, field_validator, ValidationInfo
+from pydantic import BaseModel, model_validator, field_validator, ValidationInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +25,18 @@ type LogLevel = Literal[
     "CRITICAL",
 ]
 type LogFormat = Literal["console", "json"]
+
+
+class DatabaseConfig(BaseModel):
+    path: pathlib.Path
+    echo: bool = False
+
+
+class StorageConfig(BaseModel):
+    upload_path: pathlib.Path
+    vector_path: pathlib.Path
+    file_backend: str = "local"
+    vector_backend: str = "chromadb"
 
 
 class Settings(BaseSettings):
@@ -234,14 +246,10 @@ class Settings(BaseSettings):
         path = pathlib.Path(str(v).strip())
         if path.is_absolute():
             # 绝对路径
-            # 确保路径存在
-            path.mkdir(parents=True, exist_ok=True)
             return str(path)
 
         # 相对路径 -> 拼接 PROJECT_ROOT 并 resolve 规范化
         path = (PROJECT_ROOT / path).resolve()
-        # 确保路径存在
-        path.mkdir(parents=True, exist_ok=True)
         return str(path)
 
     @classmethod
@@ -268,27 +276,27 @@ class Settings(BaseSettings):
         # 相对路径 -> 拼接 PROJECT_ROOT 并 resolve 规范化
         return (PROJECT_ROOT / raw_path).resolve()
 
-    @field_validator("upload_folder_path", "chromadb_path", mode="before")
+    @field_validator(
+        "upload_folder_path",
+        "chromadb_path",
+        "sqlite_database_path",
+        "log_file_path",
+        mode="before",
+    )
     @classmethod
-    def process_dir_paths(cls, v: str | None, info: ValidationInfo) -> str:
-        """处理 dir 路径"""
-        path = cls._resolve_path(v, info)
-        path.mkdir(parents=True, exist_ok=True)
-        return str(path)
-
-    @field_validator("sqlite_database_path", mode="before")
-    @classmethod
-    def process_file_paths(cls, v: str | None, info: ValidationInfo) -> str:
-        """处理 file 路径"""
-        path = cls._resolve_path(v, info)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return str(path)
-
-    @field_validator("log_file_path", mode="before")
-    @classmethod
-    def process_log_file_path(cls, v: str | None, info: ValidationInfo) -> str:
-        """解析日志文件路径；仅在启用文件 sink 时创建父目录。"""
+    def process_paths(cls, v: str | None, info: ValidationInfo) -> str:
+        # 这里只解析路径，目录由使用它的组件在初始化时创建
         return str(cls._resolve_path(v, info))
 
+    def database_config(self) -> DatabaseConfig:
+        return DatabaseConfig(
+            path=pathlib.Path(self.sqlite_database_path), echo=self.sqlalchemy_echo
+        )
 
-settings = Settings()
+    def storage_config(self) -> StorageConfig:
+        return StorageConfig(
+            upload_path=pathlib.Path(self.upload_folder_path),
+            vector_path=pathlib.Path(self.chromadb_path),
+            file_backend=self.file_storage_backend,
+            vector_backend=self.vector_store_perf,
+        )

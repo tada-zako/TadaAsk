@@ -8,8 +8,6 @@ from numpy.typing import NDArray
 import numpy as np
 from loguru import logger
 
-from app.core.config import settings
-
 
 @dataclass
 class VectorQueryResult:
@@ -62,18 +60,23 @@ class VectorDatabase(Protocol):
         """删除集合及其所有文档"""
         ...
 
+    def close(self) -> None: ...
+
 
 class ChromaDB:
-    def __init__(self):
+    def __init__(self, path: Path):
         # 确保向量数据库路径存在
-        Path(settings.chromadb_path).mkdir(parents=True, exist_ok=True)
+        path.mkdir(parents=True, exist_ok=True)
 
-        self._client = PersistentClient(path=settings.chromadb_path)
+        self._client = PersistentClient(path=str(path))
         self.embedding_function = DefaultEmbeddingFunction()  # 保留默认使用的嵌入函数
 
     def create_collection(self, collection_name: str):
         """创建新的集合"""
         self._client.create_collection(name=collection_name)
+
+    def close(self) -> None:
+        self._client.close()
 
     def _get_collection(self, collection_name: str) -> ChromaCollection:
         """获取集合"""

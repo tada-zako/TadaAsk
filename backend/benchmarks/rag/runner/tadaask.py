@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import json
-import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
 
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from pydantic import BaseModel
 
 from ..models import BenchmarkDocument
 from .control import ModelCallController, ModelCallLimitReached
 from .schemas import (
-    AppConfig,
     BenchmarkSearchMode,
     QueryExpansionConfig,
     RecallRunConfig,
@@ -23,6 +23,8 @@ from .schemas import (
 )
 
 if TYPE_CHECKING:
+    from app.core.config import Settings
+    from app.resources import AppResources
     from app.providers.base import Message, ModelSettings
     from app.providers.factory import FullCompleter
     from app.rag import VectorDatabase
@@ -95,7 +97,6 @@ class TadaAskRuntime:
         mode: BenchmarkSearchMode,
         search: SearchConfig,
         session_factory: async_sessionmaker[AsyncSession],
-        engine: AsyncEngine,
         vector_db: VectorDatabase,
         file_storage: FileStorage,
         indexing_service: SourceItemIndexingService,
@@ -107,7 +108,6 @@ class TadaAskRuntime:
         self._mode = mode
         self._search = search
         self._session_factory = session_factory
-        self._engine = engine
         self._vector_db = vector_db
         self._file_storage = file_storage
         self._indexing_service = indexing_service
@@ -118,29 +118,33 @@ class TadaAskRuntime:
         self._document_id_by_source_item_uid: dict[str, str] = {}
 
     @classmethod
-    async def create(
-        cls,
-        config: RecallRunConfig,
-    ) -> "TadaAskRuntime":
-        """Bootstrap isolated App storage and assemble the TadaAsk RAG runtime.
+    @asynccontextmanager
+    async def open(cls, config: RecallRunConfig) -> AsyncIterator["TadaAskRuntime"]:
+        from app.core.config import Settings
+        from app.resources import open_resources
 
-        Args:
-            config: Resolved benchmark configuration.
-
-        Returns:
-            Initialized runtime without a prepared corpus.
-        """
         if config.rebuild_workspace and config.workspace_dir.exists():
             config.workspace_dir.relative_to(DATA_ROOT)
             if config.workspace_dir == DATA_ROOT:
                 raise ValueError("benchmark workspace must be below the RAG data root")
             shutil.rmtree(config.workspace_dir)
-        cls._prepare_environment(config.app, config.workspace_dir)
+        # 只覆盖当前工作区配置，不修改进程环境或其他实例
+        settings = Settings(
+            sqlite_database_path=str(config.workspace_dir / "database" / "sqlite.db"),
+            upload_folder_path=str(config.workspace_dir / "storage"),
+            chromadb_path=str(config.workspace_dir / "vector"),
+            **config.app.model_dump(),
+        )
+        config.run_dir.mkdir(parents=True, exist_ok=True)
+        async with open_resources(
+            settings.database_config(), settings.storage_config(), migrate=True
+        ) as resources:
+            yield cls._build(config, settings, resources)
 
-        # App settings, SQLAlchemy and ChromaDB bind global state at import time.
-        from app.core.config import settings
-        from app.db import async_session, init_db, run_migrations
-        from app.db.config import engine
+    @classmethod
+    def _build(
+        cls, config: RecallRunConfig, settings: Settings, resources: AppResources
+    ) -> "TadaAskRuntime":
         from app.ingestion.parser import create_default_file_parser_factory
         from app.rag import (
             QueryExpander,
@@ -148,24 +152,15 @@ class TadaAskRuntime:
             TokenAwareTextSplitter,
             embedding_provider_factory,
             rerank_provider_factory,
-            vector_db_factory,
         )
+        from app.utils import embedding_tokenizer_factory
         from app.rag.utils.fts_tokenizer import JiebaFTSTokenizer
         from app.services.indexing import SourceItemIndexingService
         from app.services.search import HybridSearchService
-        from app.storage import file_storage_factory
-        from app.utils import embedding_tokenizer_factory
 
-        config.workspace_dir.mkdir(parents=True, exist_ok=True)
-        config.run_dir.mkdir(parents=True, exist_ok=True)
-        await run_migrations()
-        await init_db()
-
-        vector_db = vector_db_factory(settings.vector_store_perf)
-        file_storage = file_storage_factory(
-            settings.file_storage_backend,
-            base_path=settings.upload_folder_path,
-        )
+        async_session = resources.database.session_factory
+        vector_db = resources.vector_db
+        file_storage = resources.file_storage
         embedding_tokenizer = embedding_tokenizer_factory(
             embedding_mode=settings.embedding_backend,
             model_name=settings.embedding_model_name,
@@ -225,7 +220,6 @@ class TadaAskRuntime:
             mode=config.mode,
             search=config.search,
             session_factory=async_session,
-            engine=engine,
             vector_db=vector_db,
             file_storage=file_storage,
             indexing_service=indexing_service,
@@ -238,19 +232,6 @@ class TadaAskRuntime:
     def model_call_attempts(self) -> int:
         """Return persisted model attempts for the current run directory."""
         return self._model_calls.total_attempts if self._model_calls is not None else 0
-
-    @staticmethod
-    def _prepare_environment(app: AppConfig, workspace_dir: Path) -> None:
-        """Bind import-time App settings to benchmark-owned storage."""
-        os.environ["CHUNK_SIZE_TOKENS"] = str(app.chunk_size_tokens)
-        os.environ["CHUNK_OVERLAP_TOKENS"] = str(app.chunk_overlap_tokens)
-        os.environ["CHUNK_WINDOW_TOKENS"] = str(app.chunk_window_tokens)
-
-        os.environ["SQLITE_DATABASE_PATH"] = str(
-            workspace_dir / "database" / "sqlite.db"
-        )
-        os.environ["UPLOAD_FOLDER_PATH"] = str(workspace_dir / "storage")
-        os.environ["CHROMADB_PATH"] = str(workspace_dir / "vector")
 
     @staticmethod
     def _create_completer(config: QueryExpansionConfig) -> FullCompleter:
@@ -445,7 +426,3 @@ class TadaAskRuntime:
             chunks=chunks,
             model_call_attempts=self.model_call_attempts - attempts_before,
         )
-
-    async def close(self) -> None:
-        """Dispose the isolated App database engine."""
-        await self._engine.dispose()

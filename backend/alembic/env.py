@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 
 from app.db.models import Base  # 导入所有模型的 Base 类
-from app.db.config import DATABASE_URL  # 导入配置文件中的数据库 URL
+from app.core.config import Settings
+from app.db.config import database_url
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -63,7 +64,7 @@ def run_migrations_offline() -> None:
 
     """
     context.configure(
-        url=DATABASE_URL,
+        url=database_url(Settings().database_config()),
         target_metadata=target_metadata,
         include_name=include_name,
         literal_binds=True,
@@ -95,7 +96,9 @@ async def run_async_migrations() -> None:
 
     # 动态获取数据库 URL
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = DATABASE_URL
+    database = Settings().database_config()
+    database.path.parent.mkdir(parents=True, exist_ok=True)
+    configuration["sqlalchemy.url"] = database_url(database)
 
     connectable = async_engine_from_config(
         configuration=configuration,
@@ -103,16 +106,22 @@ async def run_async_migrations() -> None:
         poolclass=pool.NullPool,
     )
 
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-
-    await connectable.dispose()
+    try:
+        async with connectable.connect() as connection:
+            await connection.run_sync(do_run_migrations)
+    finally:
+        await connectable.dispose()
 
 
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
 
-    asyncio.run(run_async_migrations())
+    # 应用内迁移复用当前连接，独立 CLI 才自行读取配置并创建引擎
+    connection = config.attributes.get("connection")
+    if connection is not None:
+        do_run_migrations(connection)
+    else:
+        asyncio.run(run_async_migrations())
 
 
 if context.is_offline_mode():

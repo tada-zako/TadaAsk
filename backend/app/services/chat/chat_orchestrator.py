@@ -43,6 +43,7 @@ from app.db.schemas import (
     ChatSessionInternal,
     RAGSnapshot,
 )
+from app.core.config import Settings
 from app.core.constants import (
     ChatMessageRole,
     ChatMessageType,
@@ -120,10 +121,12 @@ class ChatOrchestratorService:
         self,
         *,
         session_factory: async_sessionmaker[AsyncSession],
+        settings: Settings,
         context_builder: ContextBuilder,
         generation_registry: GenerationRegistry,
         compaction_service: CompactionService,
     ):
+        self.settings = settings
         self.session_factory = session_factory
         self.context_builder = context_builder
         self.generation_registry = generation_registry
@@ -512,7 +515,9 @@ class ChatOrchestratorService:
             requester_type=requester_type,
             chat_input=chat_input,
         )
-        token_budget = TokenBudget.from_model_profile(provider_with_model.model_profile)
+        token_budget = TokenBudget.from_model_profile(
+            self.settings, provider_with_model.model_profile
+        )
 
         # 1.2.3 新会话标题生成
         if session_created:

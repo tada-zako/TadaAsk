@@ -21,14 +21,26 @@ def test_password_hash_can_be_verified() -> None:
     assert not verify_password("wrong password", hashed_password)
 
 
-def test_access_token_decodes_and_rejects_expired_or_corrupt_tokens() -> None:
-    token = create_access_token({"sub": "user-1"}, expires_delta=timedelta(minutes=1))
+def test_access_token_decodes_and_rejects_expired_or_corrupt_tokens(
+    app_settings,
+) -> None:
+    token = create_access_token(
+        {"sub": "user-1"}, settings=app_settings, expires_delta=timedelta(minutes=1)
+    )
 
-    assert decode_access_token(token)["sub"] == "user-1"  # type: ignore[index]
-    assert decode_access_token(
-        create_access_token({"sub": "user-1"}, expires_delta=timedelta(seconds=-1))
-    ) is None
-    assert decode_access_token("not.a.jwt") is None
+    assert decode_access_token(token, settings=app_settings)["sub"] == "user-1"  # type: ignore[index]
+    assert (
+        decode_access_token(
+            create_access_token(
+                {"sub": "user-1"},
+                settings=app_settings,
+                expires_delta=timedelta(seconds=-1),
+            ),
+            settings=app_settings,
+        )
+        is None
+    )
+    assert decode_access_token("not.a.jwt", settings=app_settings) is None
 
 
 def test_provider_api_key_cipher_round_trip_and_previous_key_rotation() -> None:

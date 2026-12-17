@@ -1,3 +1,4 @@
+from pathlib import Path
 from .chromadb import VectorQueryResult, VectorDatabase
 from .text_splitter import (
     TextChunk,
@@ -32,6 +33,8 @@ __all__ = [
 
 def vector_db_factory(
     vector_store: str,
+    *,
+    path: Path,
 ) -> VectorDatabase:
     """
     向量库工厂函数，根据配置返回对应的 VectorDatabase 实例。
@@ -40,7 +43,7 @@ def vector_db_factory(
     if vector_store == "chromadb":
         from .chromadb import ChromaDB
 
-        return ChromaDB()
+        return ChromaDB(path)
     raise ValueError(f"Unsupported vector store provider: {vector_store}")
 
 

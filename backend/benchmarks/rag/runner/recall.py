@@ -1,9 +1,7 @@
-import sys
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from loguru import logger
 
 from ..bundle import load_jsonl
 from ..models import BenchmarkCase, BenchmarkDocument, QuestionType
@@ -129,8 +127,6 @@ class RecallRunner:
 
 async def run_recall(config_path: Path) -> dict[str, Any]:
     """Run one in-process TadaAsk recall benchmark batch."""
-    logger.remove()
-    logger.add(sys.stderr, level="WARNING")
     config = load_recall_config(config_path)
 
     # 全新运行不复用之前的检查点和调用日志
@@ -146,13 +142,10 @@ async def run_recall(config_path: Path) -> dict[str, Any]:
 
     cases = load_jsonl(config.bundle_dir / "cases.jsonl", BenchmarkCase)
     documents = load_jsonl(config.bundle_dir / "documents.jsonl", BenchmarkDocument)
-    runtime = await TadaAskRuntime.create(config)
-    try:
+    async with TadaAskRuntime.open(config) as runtime:
         return await RecallRunner(
             config=config,
             cases=cases,
             documents=documents,
             runtime=runtime,
         ).run()
-    finally:
-        await runtime.close()
