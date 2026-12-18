@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.constants import SearchMode, SourceType
 from app.crud import SourceCRUD
 from app.db.models import DocumentChunk, DocumentContent
-from app.db.schemas import HybridSearchOptions, SourceCreate
-from app.services.search import SearchSourceRef
+from app.db.schemas import SourceCreate
+from app.rag.search.models import HybridSearchOptions, SearchSourceRef
 from app.services.sources import (
     SourceItemService,
     SourceItemUploadService,

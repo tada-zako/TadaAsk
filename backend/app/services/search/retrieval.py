@@ -2,13 +2,14 @@ import time
 
 from loguru import logger
 
-from .hybrid_search import HybridSearchService, SearchSourceRef
+from .hybrid_search import HybridSearchService
 from ..schemas import RAGRetrievalResult
 from ..utils import TokenBudget
 from app.rag import StandaloneQueryRewriter
 from app.providers import CITATION_MARKER_TEMPLATE, Message, StructuredCompleter
 from app.db.models import ChatMessage
-from app.db.schemas import HybridSearchOptions, RAGSnapshotItem, RAGSnapshot
+from app.rag.search.models import HybridSearchOptions, SearchSourceRef
+from app.db.schemas import RAGSnapshotItem, RAGSnapshot
 from app.core.constants import ChatMessageRole
 from app.utils import TokenCounter
 
@@ -97,6 +98,7 @@ class RAGRetrievalService:
         rag_options: HybridSearchOptions,
         completer: StructuredCompleter,
         token_budget: TokenBudget,
+        standalone_enabled: bool = False,
     ) -> RAGRetrievalResult:
         """
         处理 Chat 场景的 RAG 检索请求
@@ -106,13 +108,13 @@ class RAGRetrievalService:
         retrieval_log = logger.bind(source_count=len(sources))
         retrieval_log.bind(
             source_item_count=source_item_count,
-            standalone_enabled=rag_options.standalone_enabled,
+            standalone_enabled=standalone_enabled,
         ).info("RAG retrieval started")
         retrieval_query = user_query
         standalone_query = None
 
         # 判断是否需要进行独立查询改写
-        if rag_options.standalone_enabled:
+        if standalone_enabled:
             # 构建改写上下文
             standalone_context = self._build_standalone_context(
                 user_query=user_query,

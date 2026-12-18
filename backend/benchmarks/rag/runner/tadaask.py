@@ -29,7 +29,8 @@ if TYPE_CHECKING:
     from app.providers.factory import FullCompleter
     from app.rag import VectorDatabase
     from app.services.indexing import SourceItemIndexingService
-    from app.services.search import HybridSearchService, SearchSourceRef
+    from app.services.search import HybridSearchService
+    from app.rag.search.models import SearchSourceRef
     from app.storage import FileStorage
 
 
@@ -263,7 +264,7 @@ class TadaAskRuntime:
         documents: Sequence[BenchmarkDocument],
     ) -> None:
         """Reuse a prepared App index or materialize the controlled corpus."""
-        from app.services.search import SearchSourceRef
+        from app.rag.search.models import SearchSourceRef
 
         index_path = self._workspace_dir / "index.json"
         if index_path.is_file():
@@ -378,7 +379,7 @@ class TadaAskRuntime:
             raise RuntimeError("benchmark corpus has not been prepared")
 
         from app.core.constants import SearchMode
-        from app.db.schemas import HybridSearchOptions
+        from app.rag.search.models import HybridSearchOptions
 
         attempts_before = self.model_call_attempts
         completer = (

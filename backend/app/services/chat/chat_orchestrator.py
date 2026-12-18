@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .generation_registry import GenerationRegistry
 from .context_builder import ContextBuilder
 from .compaction_service import CompactionService
-from ..search import RAGRetrievalService, SearchSourceRef
+from ..search import RAGRetrievalService
+from app.rag.search.models import HybridSearchOptions, SearchSourceRef
 from ..schemas import (
     ChatStreamEvent,
     SessionReadyData,
@@ -36,7 +37,6 @@ from app.providers import (
 from app.crud import ChatMessageCRUD, ChatSessionCRUD
 from app.db.models import Project, ChatSession, ChatMessage, Source
 from app.db.schemas import (
-    HybridSearchOptions,
     ProviderWithModelInternalRead,
     ChatMessageRead,
     ChatSessionRead,
@@ -70,6 +70,7 @@ class RAGChatPlugin:
 
     rag_retrieval: RAGRetrievalService
     rag_options: HybridSearchOptions
+    standalone_enabled: bool = False
     source_refs: list[SearchSourceRef] = field(init=False)
 
     def __init__(
@@ -77,10 +78,12 @@ class RAGChatPlugin:
         sources: list[Source],
         rag_retrieval: RAGRetrievalService,
         rag_options: HybridSearchOptions,
+        standalone_enabled: bool = False,
     ) -> None:
         """将 ORM Source 转换为长流程安全的轻量引用"""
         self.rag_retrieval = rag_retrieval
         self.rag_options = rag_options
+        self.standalone_enabled = standalone_enabled
         self.source_refs = [
             SearchSourceRef(
                 id=source.id,
@@ -109,6 +112,7 @@ class RAGChatPlugin:
             completer=completer,
             token_budget=token_budget,
             rag_options=self.rag_options,
+            standalone_enabled=self.standalone_enabled,
         )
 
 

@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from time import perf_counter
 
-from ..schemas import SearchDebugInfo
+from app.rag.search.models import SearchDebugInfo
 
 
 @asynccontextmanager

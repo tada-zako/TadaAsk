@@ -7,7 +7,13 @@ from loguru import logger
 from numpy.typing import NDArray
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..schemas import RawSearchConfidence, SearchDebugInfo
+from app.rag.search.models import (
+    RawSearchConfidence,
+    SearchDebugInfo,
+    SearchHit,
+    HybridSearchOptions,
+    SearchSourceRef,
+)
 from ..utils import track_latency
 from app.rag import (
     VectorDatabase,
@@ -19,35 +25,13 @@ from app.rag import (
     RerankProvider,
 )
 from app.providers import StructuredCompleter
-from app.db.schemas import HybridSearchResult, HybridSearchOptions
 from app.crud import RAGSearchCRUD
 from app.core.constants import SearchMode
 
 
-@dataclass(frozen=True)
-class SearchSourceRef:
-    """RAG 检索长流程使用的 Source 轻量引用。"""
-
-    id: int
-    uid: str
-    collection_name: str
-    source_item_ids: list[int]
-
-
-@dataclass
-class RankedItem:
-    """RRF rank 传递内部 item 数据结构"""
-
-    chunk_id: int
-    score: float | None = None
-
-
 @dataclass
 class RankedList:
-    """RRF rank 传递列表数据结构"""
-
-    name: str
-    items: list[RankedItem]
+    chunk_ids: list[int]
     weight: float = 1.0
 
 
@@ -76,28 +60,16 @@ class HybridSearchService:
         k: int = 60,
         limit: int | None = None,
     ) -> list[tuple[int, float]]:
-        """
-        多路 RRF 合并算法
-        """
-        chunk_scores: dict[int, float] = {}
-
-        for ranked_list in ranked_lists:
-            for rank, item in enumerate(ranked_list.items):
-                # 过滤无效 chunk_id
-                if item.chunk_id == -1:
+        scores: dict[int, float] = {}
+        for ranked in ranked_lists:
+            for rank, chunk_id in enumerate(ranked.chunk_ids, start=1):
+                if chunk_id == -1:
                     continue
-
-                chunk_scores[item.chunk_id] = chunk_scores.get(item.chunk_id, 0.0) + (
-                    ranked_list.weight / (k + rank + 1)
+                scores[chunk_id] = scores.get(chunk_id, 0.0) + ranked.weight / (
+                    k + rank
                 )
-
-        # RRF 排序
-        sorted_chunks = sorted(
-            chunk_scores.items(),
-            key=lambda x: x[1],
-            reverse=True,
-        )
-        return sorted_chunks[:limit] if limit else sorted_chunks
+        ordered = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+        return ordered[:limit] if limit else ordered
 
     async def _vector_search_sources(
         self,
@@ -193,7 +165,7 @@ class HybridSearchService:
         self,
         *,
         chunk_ids: list[int],
-    ) -> list[HybridSearchResult]:
+    ) -> list[SearchHit]:
         """短 session 读取 RRF 命中 chunk 的展示详情。"""
         async with self.session_factory() as session:
             rag_search_crud = RAGSearchCRUD(session=session)
@@ -207,7 +179,7 @@ class HybridSearchService:
         query: str,
         ranked_lists: list[RankedList],
         options: HybridSearchOptions,
-    ) -> list[HybridSearchResult]:
+    ) -> list[SearchHit]:
         """
         RRF fetch + rerank 阶段
         rerank 可选
@@ -255,7 +227,7 @@ class HybridSearchService:
             hit.rerank_score = rerank_score
 
         # 5.2 基于最终可用 score 过滤低质量结果，避免弱相关内容进入 RAG context。
-        filtered_hits: list[HybridSearchResult] = []
+        filtered_hits: list[SearchHit] = []
         for hit in ranked_hits:
             if (
                 hit.rerank_score is not None
@@ -295,84 +267,28 @@ class HybridSearchService:
     def _estimate_confidence(
         self,
         *,
-        fts_results: list[RankedItem],
-        vector_results: list[RankedItem],
-        raw_hits: list[HybridSearchResult],
-        debug: SearchDebugInfo | None = None,
+        fts_chunk_ids: list[int],
+        vector_chunk_ids: list[int],
+        raw_hits: list[SearchHit],
     ) -> RawSearchConfidence:
-        """
-        统计 raw search 结果的 confidence；
-        """
-
-        # 计算 FTS, vector, rerank 结果重叠程度
-        fts_chunk_ids = {r.chunk_id for r in fts_results}
-        # 过滤无效 chunk_id
-        vector_chunk_ids = {r.chunk_id for r in vector_results if r.chunk_id != -1}
-        hit_chunk_ids = {hit.chunk_id for hit in raw_hits}
-
-        common_overlap_count = len(fts_chunk_ids & vector_chunk_ids)
-        rerank_overlap_count = len(hit_chunk_ids & fts_chunk_ids & vector_chunk_ids)
-
-        # 计算 raw_search score gap
-        raw_top_score = raw_hits[0].rerank_score if raw_hits else None
-        raw_second_score = raw_hits[1].rerank_score if len(raw_hits) > 1 else None
-        raw_score_gap = None
-        if raw_top_score is not None and raw_second_score is not None:
-            raw_score_gap = raw_top_score - raw_second_score
-
-        confidence = RawSearchConfidence(
-            hit_count=len(hit_chunk_ids),
-            fts_count=len(fts_chunk_ids),
-            vector_count=len(vector_chunk_ids),
-            common_overlap_count=common_overlap_count,
-            rerank_overlap_count=rerank_overlap_count,
-            hit_top_score=raw_hits[0].rrf_score if raw_hits else None,
-            hit_gap=raw_score_gap,
+        common = set(fts_chunk_ids) & (set(vector_chunk_ids) - {-1})
+        hits = {hit.chunk_id for hit in raw_hits}
+        return RawSearchConfidence(
+            hit_count=len(hits),
+            common_overlap_count=len(common),
+            rerank_overlap_count=len(common & hits),
         )
-
-        if debug:
-            debug.confidence = confidence
-
-        return confidence
 
     def _is_confident_enough(
         self,
         confidence: RawSearchConfidence,
         options: HybridSearchOptions,
     ) -> bool:
-        """
-        判断 raw search 结果的置信度情况
-
-        判断策略：
-            - 总命中数量
-            - FTS, vector, RRF+rerank 的结果重叠程度
-            - FTS, vector 是否都有命中结果 (暂不启用)
-            - 命中结果的 rerank score gap 是否不超过阈值 (暂不启用)
-        """
-
-        # 总命中
-        if confidence.hit_count < options.min_candidates:
-            return False
-
-        # FTS, vector 命中数量
-        # if confidence.fts_count == 0 or confidence.vector_count == 0:
-        #     return False
-
-        # 重叠程度
-        if confidence.common_overlap_count < options.min_common_overlap:
-            return False
-        if confidence.rerank_overlap_count < options.min_rerank_overlap:
-            return False
-
-        # 命中结果的 rerank score gap
-        # if (
-        #     confidence.hit_top_score is not None
-        #     and confidence.hit_gap is not None
-        #     and confidence.hit_gap > options.max_hit_score_gap_threshold
-        # ):
-        #     return False
-
-        return True
+        return (
+            confidence.hit_count >= options.min_candidates
+            and confidence.common_overlap_count >= options.min_common_overlap
+            and confidence.rerank_overlap_count >= options.min_rerank_overlap
+        )
 
     async def _raw_hybrid_search(
         self,
@@ -381,7 +297,7 @@ class HybridSearchService:
         sources: list[SearchSourceRef],
         options: HybridSearchOptions,
         debug: SearchDebugInfo | None = None,
-    ) -> tuple[list[RankedList], list[HybridSearchResult]]:
+    ) -> tuple[list[RankedList], list[SearchHit]]:
         """
         RAW Search 阶段
 
@@ -431,34 +347,12 @@ class HybridSearchService:
             vector_ids=[r.vector_id for r in vector_results],
         )
 
-        # 3.1 构建 RRF 输入的 ranked lists
-        fts_ranked_list = RankedList(
-            name="fts_raw",
-            items=[
-                RankedItem(
-                    chunk_id=r.chunk_id,
-                    score=r.score,
-                )
-                for r in fts_results
-            ],
-            weight=1.0,
-        )
-
-        vector_ranked_list = RankedList(
-            name="vector_raw",
-            items=[
-                RankedItem(
-                    chunk_id=vector_id_to_chunk_id.get(
-                        r.vector_id, -1
-                    ),  # 如果没有找到对应的 chunk_id，则使用 -1 占位，后续会被过滤掉
-                    score=r.distance,
-                )
-                for r in vector_results
-            ],
-            weight=1.0,
-        )
-
-        ranked_lists = [fts_ranked_list, vector_ranked_list]
+        ranked_lists = [
+            RankedList([r.chunk_id for r in fts_results]),
+            RankedList(
+                [vector_id_to_chunk_id.get(r.vector_id, -1) for r in vector_results]
+            ),
+        ]
 
         # 3.2 执行 RRF rank 以及可选的 rerank
         hit_results = await self._rrf_fetch_and_rerank(
@@ -487,7 +381,7 @@ class HybridSearchService:
         options: HybridSearchOptions,
         completer: StructuredCompleter,
         debug: SearchDebugInfo | None = None,
-    ) -> list[HybridSearchResult]:
+    ) -> list[SearchHit]:
         """
         FULL Search 阶段
 
@@ -560,57 +454,21 @@ class HybridSearchService:
                 *vector_search_tasks
             )
 
-        # 4.1 构建 FTS search 的 ranked list
-        fts_ranked_list = RankedList(
-            name="fts_keywords",
-            items=[
-                RankedItem(
-                    chunk_id=r.chunk_id,
-                    score=r.score,
-                )
-                for r in fts_results
-            ],
-            weight=0.9,
-        )
-
-        # 4.2 构建 vector search 的 ranked list
-        vector_ranked_lists = []
-
-        # 4.2.1 创建 vector_id -> chunk_id 的映射
-        all_vector_ids = [r.vector_id for sublist in vector_results for r in sublist]
-        vector_id_to_chunk_id = await self._get_chunk_ids_by_vector_ids(
-            vector_ids=all_vector_ids,
-        )
-
-        for index, vector_result_list in enumerate(vector_results):
-            # 4.2.2 构建 ranked list
-            if index == 0:
-                # hyde 查询
-                weight = 0.8
-                name = "vector_hyde"
-            else:
-                # alternative 查询
-                weight = 0.7
-                name = "vector_alternative"
-
-            vector_ranked_lists.append(
-                RankedList(
-                    name=name,
-                    items=[
-                        RankedItem(
-                            chunk_id=vector_id_to_chunk_id.get(
-                                r.vector_id, -1
-                            ),  # 如果没有找到对应的 chunk_id，则使用 -1 占位，后续会被过滤掉
-                            score=r.distance,
-                        )
-                        for r in vector_result_list
-                    ],
-                    weight=weight,
-                )
+        all_vector_ids = [r.vector_id for group in vector_results for r in group]
+        mapping = await self._get_chunk_ids_by_vector_ids(vector_ids=all_vector_ids)
+        # 第一组向量来自假设文档，其余各组来自改写问题
+        vector_ranked_lists = [
+            RankedList(
+                [mapping.get(r.vector_id, -1) for r in group],
+                weight=0.8 if index == 0 else 0.7,
             )
-
-        # 4.3 构建完整的 ranked lists；包含 raw search 和 expanded search 的结果
-        all_ranked_lists = raw_ranked_lists + [fts_ranked_list] + vector_ranked_lists
+            for index, group in enumerate(vector_results)
+        ]
+        all_ranked_lists = [
+            *raw_ranked_lists,
+            RankedList([r.chunk_id for r in fts_results], weight=0.9),
+            *vector_ranked_lists,
+        ]
 
         # 4.4 执行 RRF rank 以及可选的 rerank
         hit_results = await self._rrf_fetch_and_rerank(
@@ -620,7 +478,7 @@ class HybridSearchService:
         )
 
         if debug:
-            debug.expanded_queries = expanded_query
+            debug.expanded_queries = expanded_query.model_copy(deep=True)
             debug.candidate_counts.update(
                 {
                     "full_fts": len(fts_results),
@@ -640,7 +498,7 @@ class HybridSearchService:
         options: HybridSearchOptions,
         completer: StructuredCompleter,
         enable_debug: bool = False,
-    ) -> list[HybridSearchResult]:
+    ) -> list[SearchHit]:
         """
         Hybrid Search 主方法
         """
@@ -656,8 +514,8 @@ class HybridSearchService:
             debug=debug,
         )
         logger.bind(
-            fts_candidate_count=len(ranked_lists[0].items),
-            vector_candidate_count=len(ranked_lists[1].items),
+            fts_candidate_count=len(ranked_lists[0].chunk_ids),
+            vector_candidate_count=len(ranked_lists[1].chunk_ids),
             result_count=len(raw_hits),
         ).info("Raw RAG search completed")
 
@@ -669,11 +527,12 @@ class HybridSearchService:
         else:
             # 2.2.0 计算 confidence；
             raw_confidence = self._estimate_confidence(
-                fts_results=ranked_lists[0].items,
-                vector_results=ranked_lists[1].items,
+                fts_chunk_ids=ranked_lists[0].chunk_ids,
+                vector_chunk_ids=ranked_lists[1].chunk_ids,
                 raw_hits=raw_hits,
-                debug=debug,
             )
+            if debug is not None:
+                debug.confidence = raw_confidence
 
             if options.mode == SearchMode.ADAPTIVE and self._is_confident_enough(
                 raw_confidence, options

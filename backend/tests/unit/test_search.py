@@ -5,13 +5,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import ChatMessageRole, SearchMode, SourceType
 from app.db.models import ChatMessage, DocumentChunk, Source, SourceItem
-from app.db.schemas import HybridSearchOptions, HybridSearchResult
+from app.rag.search.models import HybridSearchOptions, SearchHit, SearchSourceRef
 from app.rag import FTSResult, QueryExpander
 from app.services.search.hybrid_search import (
     HybridSearchService,
-    RankedItem,
     RankedList,
-    SearchSourceRef,
 )
 from app.services.search.retrieval import RAGRetrievalService
 from app.services.utils import TokenBudget
@@ -57,7 +55,9 @@ class FailingVectorDB(FakeVectorDatabase):
         raise RuntimeError("vector backend unavailable")
 
 
-async def create_search_data(session: AsyncSession) -> tuple[SearchSourceRef, list[DocumentChunk]]:
+async def create_search_data(
+    session: AsyncSession,
+) -> tuple[SearchSourceRef, list[DocumentChunk]]:
     source = Source(
         source_name=f"search-{id(session)}",
         collection_name=f"search-{id(session)}",
@@ -113,7 +113,9 @@ async def create_search_data(session: AsyncSession) -> tuple[SearchSourceRef, li
     )
 
 
-def build_search_service(session_factory, vector_db, fts, rerank) -> HybridSearchService:
+def build_search_service(
+    session_factory, vector_db, fts, rerank
+) -> HybridSearchService:
     return HybridSearchService(
         session_factory=session_factory,
         vector_db=vector_db,
@@ -125,12 +127,14 @@ def build_search_service(session_factory, vector_db, fts, rerank) -> HybridSearc
 
 
 def test_rrf_merge_honors_weights_ignores_invalid_chunks_and_limits() -> None:
-    service = build_search_service(None, FakeVectorDatabase(), RecordingFTS([]), FakeRerankProvider())
+    service = build_search_service(
+        None, FakeVectorDatabase(), RecordingFTS([]), FakeRerankProvider()
+    )
 
     merged = service._rrf_merge(
         [
-            RankedList("fts", [RankedItem(1), RankedItem(-1)], weight=1.0),
-            RankedList("vector", [RankedItem(2), RankedItem(1)], weight=2.0),
+            RankedList([1, -1]),
+            RankedList([2, 1], weight=2.0),
         ],
         k=1,
         limit=1,
@@ -171,7 +175,9 @@ async def test_fast_hybrid_search_merges_fts_and_vector_and_filters_source_items
 
     assert [result.chunk_id for result in results] == [chunks[0].id]
     assert fts.semantic_calls == [("python deployment", source_ref.source_item_ids, 30)]
-    assert vector_db.where_filters == [{"source_item_id": {"$in": source_ref.source_item_ids}}]
+    assert vector_db.where_filters == [
+        {"source_item_id": {"$in": source_ref.source_item_ids}}
+    ]
     assert rerank.calls == [("python deployment", ["python deployment guide"])]
 
 
@@ -180,14 +186,19 @@ async def test_search_handles_empty_sources_component_failure_and_adaptive_fallb
     session_factory,
 ) -> None:
     fts = RecordingFTS([])
-    service = build_search_service(session_factory, FakeVectorDatabase(), fts, FakeRerankProvider())
+    service = build_search_service(
+        session_factory, FakeVectorDatabase(), fts, FakeRerankProvider()
+    )
 
-    assert await service.search(
-        query="empty",
-        sources=[],
-        options=HybridSearchOptions(mode=SearchMode.FAST),
-        completer=FakeCompleter(),
-    ) == []
+    assert (
+        await service.search(
+            query="empty",
+            sources=[],
+            options=HybridSearchOptions(mode=SearchMode.FAST),
+            completer=FakeCompleter(),
+        )
+        == []
+    )
 
     source = SearchSourceRef(1, "source", "missing", [1])
     service._full_hybrid_search = AsyncMock(return_value=[])
@@ -275,10 +286,9 @@ async def test_search_returns_fts_hits_when_vector_component_fails(
 
 @pytest.mark.asyncio
 async def test_rag_retrieval_builds_citations_snapshot_and_standalone_query() -> None:
-    result = HybridSearchResult(
+    result = SearchHit(
         chunk_id=7,
         vector_id="vector-7",
-        chunk_index=0,
         content=" excerpt ",
         source_id=3,
         source_uid="source-uid",
@@ -294,16 +304,28 @@ async def test_rag_retrieval_builds_citations_snapshot_and_standalone_query() ->
     )
     hybrid = AsyncMock()
     hybrid.search = AsyncMock(return_value=[result, result])
-    retrieval = RAGRetrievalService(hybrid_search_service=hybrid, token_counter=FakeTokenCounter())
+    retrieval = RAGRetrievalService(
+        hybrid_search_service=hybrid, token_counter=FakeTokenCounter()
+    )
     completer = FakeCompleter(structured_result={"query": "rewritten question"})
-    recent = [ChatMessage(sequence=1, role=ChatMessageRole.USER, message="older", provider="p", model="m", chat_session_id=1)]
+    recent = [
+        ChatMessage(
+            sequence=1,
+            role=ChatMessageRole.USER,
+            message="older",
+            provider="p",
+            model="m",
+            chat_session_id=1,
+        )
+    ]
 
     retrieved = await retrieval.retrieve_for_chat(
         sources=[],
         user_query="follow up",
         recent_messages=recent,
         compaction_message=None,
-        rag_options=HybridSearchOptions(standalone_enabled=True),
+        rag_options=HybridSearchOptions(),
+        standalone_enabled=True,
         completer=completer,
         token_budget=TokenBudget(context_window_tokens=50, max_output_tokens=10),
     )
@@ -319,7 +341,9 @@ async def test_rag_retrieval_builds_citations_snapshot_and_standalone_query() ->
 async def test_rag_retrieval_empty_result_has_valid_empty_snapshot() -> None:
     hybrid = AsyncMock()
     hybrid.search = AsyncMock(return_value=[])
-    retrieval = RAGRetrievalService(hybrid_search_service=hybrid, token_counter=FakeTokenCounter())
+    retrieval = RAGRetrievalService(
+        hybrid_search_service=hybrid, token_counter=FakeTokenCounter()
+    )
 
     retrieved = await retrieval.retrieve_for_chat(
         sources=[],

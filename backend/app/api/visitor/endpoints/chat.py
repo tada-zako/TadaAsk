@@ -19,8 +19,8 @@ from app.services.chat import ChatInput, RAGChatPlugin
 from app.providers import FullCompleter, completer_factory, ModelSettings
 from app.crud import ProjectCRUD, RAGSearchCRUD
 from app.db.models import Provider, ModelProfile, Project, ProjectWidget
+from app.rag.search.models import HybridSearchOptions
 from app.db.schemas import (
-    HybridSearchOptions,
     ProviderWithModelInternalRead,
     ProviderRead,
     ModelProfileRead,
@@ -214,12 +214,11 @@ async def get_rag_plugin(
         rerank_k=settings.rag_rerank_k,
         max_alternative_queries=settings.rag_max_alternative_queries,
         max_keywords=settings.rag_max_keywords,
-        standalone_enabled=settings.rag_standalone_enabled,
     )
+    standalone_enabled = settings.rag_standalone_enabled
 
     if not provider_with_model.model_profile.supports_structured:
-        if rag_options.standalone_enabled:
-            rag_options.standalone_enabled = False
+        standalone_enabled = False
 
         if rag_options.mode == SearchMode.ADAPTIVE:
             rag_options.mode = SearchMode.FAST
@@ -244,6 +243,7 @@ async def get_rag_plugin(
             rag_retrieval=rag_retrieval,
             sources=sources,
             rag_options=rag_options,
+            standalone_enabled=standalone_enabled,
         )
 
 

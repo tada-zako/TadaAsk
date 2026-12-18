@@ -13,7 +13,8 @@ from ...deps import (
 from ...schemas import AdminRAGChatRequest
 from app.crud import ModelProfileCRUD, ProjectCRUD, RAGSearchCRUD
 from app.db.models import Project, Source
-from app.db.schemas import HybridSearchOptions, ProviderWithModelInternalRead
+from app.rag.search.models import HybridSearchOptions
+from app.db.schemas import ProviderWithModelInternalRead
 from app.providers import FullCompleter, ModelSettings, completer_factory
 from app.services.chat import ChatInput, ChatOrchestratorService, RAGChatPlugin
 from app.services.search import RAGRetrievalService
@@ -140,14 +141,16 @@ def _build_admin_rag_plugin(
         return None
 
     rag_options = HybridSearchOptions.model_validate(
-        chat_request.rag_options.model_dump()
+        chat_request.rag_options.model_dump(
+            by_alias=False, exclude={"standalone_enabled"}
+        )
     )
+    standalone_enabled = chat_request.rag_options.standalone_enabled
 
     # 如果 model 不支持 structured：
     if not provider_with_model.model_profile.supports_structured:
         # - standalone rewriter 自动降级
-        if rag_options.standalone_enabled:
-            rag_options.standalone_enabled = False
+        standalone_enabled = False
 
         # - SearchMode.ADAPTIVE 降级为 SearchMode.FAST
         if rag_options.mode == SearchMode.ADAPTIVE:
@@ -163,6 +166,7 @@ def _build_admin_rag_plugin(
         sources=sources,
         rag_retrieval=rag_retrieval,
         rag_options=rag_options,
+        standalone_enabled=standalone_enabled,
     )
 
 

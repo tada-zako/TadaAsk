@@ -12,8 +12,7 @@ from app.core.constants import (
     RAGJobStatus,
     RAGJobType,
 )
-from app.db.schemas import HybridSearchResult, HybridSearchRequest, SourceItemRead
-from app.services import SearchDebugInfo
+from app.db.schemas import HybridSearchRequest, SourceItemRead
 
 
 class AdminChatRequest(BaseModel):
@@ -281,11 +280,3 @@ class ActiveRAGJobsResponse(BaseModel):
         alias_generator=to_camel,
         validate_by_name=True,
     )
-
-
-class HybridSearchResponse(BaseModel):
-    """混合搜索响应结构体"""
-
-    raw_query: str
-    results: list[HybridSearchResult] = Field(default_factory=list)
-    debug_info: SearchDebugInfo | None = None

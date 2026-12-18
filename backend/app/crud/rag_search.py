@@ -3,7 +3,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Source, SourceItem, DocumentChunk, ProjectSourceLink
-from app.db.schemas import HybridSearchResult
+from app.rag.search.models import SearchHit
 from app.core.constants import SourceItemProcessStatus
 
 
@@ -131,7 +131,7 @@ class RAGSearchCRUD:
     async def get_ranked_results_by_chunk_ids(
         self,
         chunk_ids: list[int],
-    ) -> list[HybridSearchResult]:
+    ) -> list[SearchHit]:
         """
         根据 chunk_id 列表获取对应的 search result 详情列表
         返回结果列表顺序与传入 chunk_ids 保持一致
@@ -143,7 +143,6 @@ class RAGSearchCRUD:
             select(
                 DocumentChunk.id.label("chunk_id"),
                 DocumentChunk.vector_id,
-                DocumentChunk.chunk_index,
                 DocumentChunk.chunk_content.label("content"),
                 DocumentChunk.page_number,
                 DocumentChunk.section_header,
@@ -170,33 +169,4 @@ class RAGSearchCRUD:
         # NOTE: 数据库检索结果会打乱原本的 chunk_ids 顺序
         row_map = {row["chunk_id"]: row for row in rows}
 
-        search_results = []
-        for cid in chunk_ids:
-            row = row_map.get(cid)
-            if not row:
-                continue
-
-            search_results.append(
-                HybridSearchResult(
-                    chunk_id=row["chunk_id"],
-                    vector_id=row["vector_id"],
-                    chunk_index=row["chunk_index"],
-                    content=row["content"],
-                    page_number=row["page_number"],
-                    section_header=row["section_header"],
-                    metadata=row["metadata"],
-                    source_item_id=row["source_item_id"],
-                    source_item_uid=row["source_item_uid"],
-                    title=row["title"],
-                    filename=row["filename"],
-                    origin_url=row["origin_url"],
-                    source_id=row["source_id"],
-                    source_uid=row["source_uid"],
-                    source_name=row["source_name"],
-                    # RRF 分数和 Rerank 分数后续填入
-                    rrf_score=None,
-                    rerank_score=None,
-                )
-            )
-
-        return search_results
+        return [SearchHit(**row_map[cid]) for cid in chunk_ids if cid in row_map]
