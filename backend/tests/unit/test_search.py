@@ -10,13 +10,16 @@ from app.core.constants import (
     SourceType,
 )
 from app.db.models import ChatMessage, DocumentChunk, Source, SourceItem
-from app.rag.search.models import HybridSearchOptions, SearchHit, SearchSourceRef
+from app.rag.search import (
+    HybridSearch,
+    HybridSearchOptions,
+    SearchHit,
+    SearchResult,
+    SearchSourceRef,
+)
 from app.rag import FTSResult, QueryExpander
 from app.rag.storage import SQLiteSearchReader
-from app.services.search.hybrid_search import (
-    HybridSearchService,
-    RankedList,
-)
+from app.rag.search.hybrid import RankedList
 from app.services.search.retrieval import RAGRetrievalService
 from app.services.utils import TokenBudget
 from tests.helpers import (
@@ -120,10 +123,8 @@ async def create_search_data(
     )
 
 
-def build_search_service(
-    session_factory, vector_db, fts, rerank
-) -> HybridSearchService:
-    return HybridSearchService(
+def build_search_service(session_factory, vector_db, fts, rerank) -> HybridSearch:
+    return HybridSearch(
         reader=SQLiteSearchReader(session_factory=session_factory, fts_provider=fts),
         vector_db=vector_db,
         query_expander=QueryExpander(cache_enabled=False),
@@ -179,7 +180,7 @@ async def test_fast_hybrid_search_merges_fts_and_vector_and_filters_source_items
         completer=FakeCompleter(),
     )
 
-    assert [result.chunk_id for result in results] == [chunks[0].id]
+    assert [result.chunk_id for result in results.hits] == [chunks[0].id]
     assert fts.semantic_calls == [("python deployment", source_ref.source_item_ids, 30)]
     assert vector_db.where_filters == [
         {"source_item_id": {"$in": source_ref.source_item_ids}}
@@ -196,15 +197,12 @@ async def test_search_handles_empty_sources_component_failure_and_adaptive_fallb
         session_factory, FakeVectorDatabase(), fts, FakeRerankProvider()
     )
 
-    assert (
-        await service.search(
-            query="empty",
-            sources=[],
-            options=HybridSearchOptions(mode=SearchMode.FAST),
-            completer=FakeCompleter(),
-        )
-        == []
-    )
+    assert await service.search(
+        query="empty",
+        sources=[],
+        options=HybridSearchOptions(mode=SearchMode.FAST),
+        completer=FakeCompleter(),
+    ) == SearchResult([], None)
 
     source = SearchSourceRef(1, "source", "missing", [1])
     service._full_hybrid_search = AsyncMock(return_value=[])
@@ -260,10 +258,10 @@ async def test_full_search_uses_keyword_fts_and_can_skip_reranking(
         ),
     )
 
-    assert [result.chunk_id for result in results] == [chunks[0].id]
+    assert [result.chunk_id for result in results.hits] == [chunks[0].id]
     assert fts.keyword_calls == [(["deploy"], source_ref.source_item_ids, 30)]
     assert rerank.calls == []
-    assert results[0].rerank_score is None
+    assert results.hits[0].rerank_score is None
 
 
 @pytest.mark.asyncio
@@ -287,7 +285,7 @@ async def test_search_returns_fts_hits_when_vector_component_fails(
         completer=FakeCompleter(),
     )
 
-    assert [result.chunk_id for result in results] == [chunks[0].id]
+    assert [result.chunk_id for result in results.hits] == [chunks[0].id]
 
 
 @pytest.mark.asyncio
@@ -309,7 +307,9 @@ async def test_rag_retrieval_builds_citations_snapshot_and_standalone_query() ->
         metadata={"anchor": "#setup"},
     )
     hybrid = AsyncMock()
-    hybrid.search = AsyncMock(return_value=[result, result])
+    hybrid.search = AsyncMock(
+        return_value=SearchResult([result, result], SearchMode.ADAPTIVE)
+    )
     retrieval = RAGRetrievalService(
         hybrid_search_service=hybrid, token_counter=FakeTokenCounter()
     )
@@ -346,7 +346,7 @@ async def test_rag_retrieval_builds_citations_snapshot_and_standalone_query() ->
 @pytest.mark.asyncio
 async def test_rag_retrieval_empty_result_has_valid_empty_snapshot() -> None:
     hybrid = AsyncMock()
-    hybrid.search = AsyncMock(return_value=[])
+    hybrid.search = AsyncMock(return_value=SearchResult([], None))
     retrieval = RAGRetrievalService(
         hybrid_search_service=hybrid, token_counter=FakeTokenCounter()
     )

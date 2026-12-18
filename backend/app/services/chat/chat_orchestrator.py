@@ -11,7 +11,7 @@ from .generation_registry import GenerationRegistry
 from .context_builder import ContextBuilder
 from .compaction_service import CompactionService
 from ..search import RAGRetrievalService
-from app.rag.search.models import HybridSearchOptions, SearchSourceRef
+from app.rag.search import HybridSearchOptions, SearchSourceRef
 from ..schemas import (
     ChatStreamEvent,
     SessionReadyData,

@@ -2,13 +2,12 @@ import time
 
 from loguru import logger
 
-from .hybrid_search import HybridSearchService
 from ..schemas import RAGRetrievalResult
 from ..utils import TokenBudget
 from app.rag import StandaloneQueryRewriter
 from app.providers import CITATION_MARKER_TEMPLATE, Message, StructuredCompleter
 from app.db.models import ChatMessage
-from app.rag.search.models import HybridSearchOptions, SearchSourceRef
+from app.rag.search import HybridSearch, HybridSearchOptions, SearchSourceRef
 from app.db.schemas import RAGSnapshotItem, RAGSnapshot
 from app.core.constants import ChatMessageRole
 from app.utils import TokenCounter
@@ -23,7 +22,7 @@ class RAGRetrievalService:
     def __init__(
         self,
         *,
-        hybrid_search_service: HybridSearchService,
+        hybrid_search_service: HybridSearch,
         token_counter: TokenCounter,
     ):
         self.hybrid_search_service = hybrid_search_service
@@ -146,7 +145,7 @@ class RAGRetrievalService:
         blocks: list[str] = []
         snapshot_items: list[RAGSnapshotItem] = []
 
-        for index, result in enumerate(search_results):
+        for citation_id, result in enumerate(search_results.hits, start=1):
             """
             构建的 blocks 示例：
             [[citation:1]] Document Title / Section Header
@@ -155,7 +154,6 @@ class RAGRetrievalService:
             Document2 content...
             ...
             """
-            citation_id = index + 1
             title = result.title or result.filename
             citation_marker = CITATION_MARKER_TEMPLATE.format(citation_id=citation_id)
             header = f"{citation_marker} {title}"

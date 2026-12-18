@@ -34,7 +34,8 @@ from app.services.sources import (
 )
 from app.services.indexing import SourceItemIndexingService
 from app.services.jobs import RAGJobManager
-from app.services.search import HybridSearchService, RAGRetrievalService
+from app.rag.search import HybridSearch
+from app.services.search import RAGRetrievalService
 from app.services.model_profiles import ModelProfileService
 from app.services.chat import (
     ChatSessionOpsService,
@@ -288,8 +289,8 @@ def get_source_item_service(
     )
 
 
-def get_hybrid_search_service(request: Request) -> HybridSearchService:
-    """HybridSearchService 依赖注入接口"""
+def get_hybrid_search_service(request: Request) -> HybridSearch:
+    """HybridSearch 依赖注入接口"""
     return request.app.state.hybrid_search_service
 
 
@@ -395,7 +396,7 @@ SourceItemIndexingServiceDeps = Annotated[
     Depends(get_source_item_indexing_service),
 ]
 HybridSearchServiceDeps = Annotated[
-    HybridSearchService,
+    HybridSearch,
     Depends(get_hybrid_search_service),
 ]
 RAGRetrievalServiceDeps = Annotated[

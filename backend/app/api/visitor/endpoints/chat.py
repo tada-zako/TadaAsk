@@ -19,7 +19,7 @@ from app.services.chat import ChatInput, RAGChatPlugin
 from app.providers import FullCompleter, completer_factory, ModelSettings
 from app.crud import ProjectCRUD, RAGSearchCRUD
 from app.db.models import Provider, ModelProfile, Project, ProjectWidget
-from app.rag.search.models import HybridSearchOptions
+from app.rag.search import HybridSearchOptions
 from app.db.schemas import (
     ProviderWithModelInternalRead,
     ProviderRead,

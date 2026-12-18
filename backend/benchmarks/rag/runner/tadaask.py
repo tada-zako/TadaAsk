@@ -29,8 +29,7 @@ if TYPE_CHECKING:
     from app.providers.factory import FullCompleter
     from app.rag import VectorDatabase
     from app.services.indexing import SourceItemIndexingService
-    from app.services.search import HybridSearchService
-    from app.rag.search.models import SearchSourceRef
+    from app.rag.search import HybridSearch, SearchSourceRef
     from app.storage import FileStorage
 
 
@@ -101,7 +100,7 @@ class TadaAskRuntime:
         vector_db: VectorDatabase,
         file_storage: FileStorage,
         indexing_service: SourceItemIndexingService,
-        search_service: HybridSearchService,
+        search_service: HybridSearch,
         completer: FullCompleter | None,
         model_calls: ModelCallController | None,
     ) -> None:
@@ -158,7 +157,7 @@ class TadaAskRuntime:
         from app.rag.utils.fts_tokenizer import JiebaFTSTokenizer
         from app.services.indexing import SourceItemIndexingService
         from app.rag.storage import SQLiteSearchReader
-        from app.services.search import HybridSearchService
+        from app.rag.search import HybridSearch
 
         async_session = resources.database.session_factory
         vector_db = resources.vector_db
@@ -195,7 +194,7 @@ class TadaAskRuntime:
             embedding=embedding,
             fts_provider=fts_provider,
         )
-        search_service = HybridSearchService(
+        search_service = HybridSearch(
             reader=SQLiteSearchReader(
                 session_factory=async_session, fts_provider=fts_provider
             ),
@@ -266,7 +265,7 @@ class TadaAskRuntime:
         documents: Sequence[BenchmarkDocument],
     ) -> None:
         """Reuse a prepared App index or materialize the controlled corpus."""
-        from app.rag.search.models import SearchSourceRef
+        from app.rag.search import SearchSourceRef
 
         index_path = self._workspace_dir / "index.json"
         if index_path.is_file():
@@ -381,7 +380,7 @@ class TadaAskRuntime:
             raise RuntimeError("benchmark corpus has not been prepared")
 
         from app.core.constants import SearchMode
-        from app.rag.search.models import HybridSearchOptions
+        from app.rag.search import HybridSearchOptions
 
         attempts_before = self.model_call_attempts
         completer = (
@@ -406,7 +405,6 @@ class TadaAskRuntime:
                     vector_k=self._search.vector_k,
                     rerank_k=self._search.rerank_k,
                 ),
-                # The App Fast branch never dereferences its completer argument.
                 completer=completer,
             )
         except ModelCallLimitReached as exc:
@@ -423,7 +421,7 @@ class TadaAskRuntime:
                 rrf_score=result.rrf_score,
                 rerank_score=result.rerank_score,
             )
-            for rank, result in enumerate(results, start=1)
+            for rank, result in enumerate(results.hits, start=1)
         ]
         return RetrievalOutcome(
             chunks=chunks,

@@ -13,7 +13,7 @@ from ...deps import (
 from ...schemas import AdminRAGChatRequest
 from app.crud import ModelProfileCRUD, ProjectCRUD, RAGSearchCRUD
 from app.db.models import Project, Source
-from app.rag.search.models import HybridSearchOptions
+from app.rag.search import HybridSearchOptions
 from app.db.schemas import ProviderWithModelInternalRead
 from app.providers import FullCompleter, ModelSettings, completer_factory
 from app.services.chat import ChatInput, ChatOrchestratorService, RAGChatPlugin
