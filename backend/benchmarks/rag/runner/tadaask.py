@@ -157,6 +157,7 @@ class TadaAskRuntime:
         from app.utils import embedding_tokenizer_factory
         from app.rag.utils.fts_tokenizer import JiebaFTSTokenizer
         from app.services.indexing import SourceItemIndexingService
+        from app.rag.storage import SQLiteSearchReader
         from app.services.search import HybridSearchService
 
         async_session = resources.database.session_factory
@@ -195,11 +196,12 @@ class TadaAskRuntime:
             fts_provider=fts_provider,
         )
         search_service = HybridSearchService(
-            session_factory=async_session,
+            reader=SQLiteSearchReader(
+                session_factory=async_session, fts_provider=fts_provider
+            ),
             vector_db=vector_db,
             query_expander=QueryExpander(),
             embedding=embedding,
-            fts_provider=fts_provider,
             rerank_provider=rerank,
         )
         if config.mode == BenchmarkSearchMode.FAST:

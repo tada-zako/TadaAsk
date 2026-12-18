@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 from loguru import logger
 from numpy.typing import NDArray
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from app.rag.search.reader import SearchReader
 
 from app.rag.search.models import (
     RawSearchConfidence,
@@ -19,13 +19,10 @@ from app.rag import (
     VectorDatabase,
     VectorQueryResult,
     QueryExpander,
-    FTSResult,
-    FTSProvider,
     EmbeddingProvider,
     RerankProvider,
 )
 from app.providers import StructuredCompleter
-from app.crud import RAGSearchCRUD
 from app.core.constants import SearchMode
 
 
@@ -39,19 +36,17 @@ class HybridSearchService:
     def __init__(
         self,
         *,
-        session_factory: async_sessionmaker[AsyncSession],
+        reader: SearchReader,
         vector_db: VectorDatabase,
         query_expander: QueryExpander,
         embedding: EmbeddingProvider,
-        fts_provider: FTSProvider,
         rerank_provider: RerankProvider,
     ):
         """具体的参数由依赖注入"""
-        self.session_factory = session_factory
+        self.reader = reader
         self.vector_db = vector_db
         self.query_expander = query_expander
         self.embedding = embedding
-        self.fts_provider = fts_provider
         self.rerank_provider = rerank_provider
 
     def _rrf_merge(
@@ -111,73 +106,12 @@ class HybridSearchService:
             item for sublist in results if isinstance(sublist, list) for item in sublist
         ]
 
-    async def _semantic_fts_search(
-        self,
-        *,
-        query: str,
-        source_item_ids: list[int],
-        limit: int,
-    ) -> list[FTSResult]:
-        """短 session 执行语义 FTS 检索"""
-        if not source_item_ids:
-            return []
-
-        async with self.session_factory() as session:
-            result = await self.fts_provider.semantic_search(
-                session=session,
-                user_query=query,
-                source_item_ids=source_item_ids,
-                limit=limit,
-            )
-            logger.debug("HybridSearch finished a semantic FTS search")
-            return result
-
-    async def _keywords_fts_search(
-        self,
-        *,
-        lex_queries: list[str],
-        source_item_ids: list[int],
-        limit: int,
-    ) -> list[FTSResult]:
-        """短 session 执行关键词 FTS 检索。"""
-        if not source_item_ids:
-            return []
-
-        async with self.session_factory() as session:
-            return await self.fts_provider.keywords_search(
-                session=session,
-                lex_queries=lex_queries,
-                source_item_ids=source_item_ids,
-                limit=limit,
-            )
-
-    async def _get_chunk_ids_by_vector_ids(
-        self, *, vector_ids: list[str]
-    ) -> dict[str, int]:
-        """短 session 读取 vector_id -> chunk_id 映射。"""
-        async with self.session_factory() as session:
-            rag_search_crud = RAGSearchCRUD(session=session)
-            return await rag_search_crud.get_chunk_ids_by_vector_ids(
-                vector_ids=vector_ids,
-            )
-
-    async def _get_ranked_results_by_chunk_ids(
-        self,
-        *,
-        chunk_ids: list[int],
-    ) -> list[SearchHit]:
-        """短 session 读取 RRF 命中 chunk 的展示详情。"""
-        async with self.session_factory() as session:
-            rag_search_crud = RAGSearchCRUD(session=session)
-            return await rag_search_crud.get_ranked_results_by_chunk_ids(
-                chunk_ids=chunk_ids,
-            )
-
     async def _rrf_fetch_and_rerank(
         self,
         *,
         query: str,
         ranked_lists: list[RankedList],
+        source_item_ids: list[int],
         options: HybridSearchOptions,
     ) -> list[SearchHit]:
         """
@@ -201,8 +135,9 @@ class HybridSearchService:
         chunk_id_to_rrf_score = dict(rrf_results)
 
         # 3. 基于 chunk_id 获取对应的 search result 详情
-        ranked_hits = await self._get_ranked_results_by_chunk_ids(
+        ranked_hits = await self.reader.get_ranked_results_by_chunk_ids(
             chunk_ids=chunk_ids,
+            source_item_ids=source_item_ids,
         )
 
         # 3.1 如果没有命中结果，直接返回
@@ -317,7 +252,7 @@ class HybridSearchService:
             item_id for source in sources for item_id in source.source_item_ids
         ]
         fts_task = asyncio.create_task(
-            self._semantic_fts_search(
+            self.reader.semantic_search(
                 query=query,
                 source_item_ids=source_item_ids,
                 limit=options.fts_k,
@@ -343,7 +278,8 @@ class HybridSearchService:
             vector_results = await vector_search_task
 
         # 3.0 构建 vector_id -> chunk_id 的映射
-        vector_id_to_chunk_id = await self._get_chunk_ids_by_vector_ids(
+        vector_id_to_chunk_id = await self.reader.get_chunk_ids_by_vector_ids(
+            source_item_ids=source_item_ids,
             vector_ids=[r.vector_id for r in vector_results],
         )
 
@@ -356,6 +292,7 @@ class HybridSearchService:
 
         # 3.2 执行 RRF rank 以及可选的 rerank
         hit_results = await self._rrf_fetch_and_rerank(
+            source_item_ids=source_item_ids,
             query=query,
             ranked_lists=ranked_lists,
             options=options,
@@ -422,7 +359,7 @@ class HybridSearchService:
             item_id for source in sources for item_id in source.source_item_ids
         ]
         fts_task = asyncio.create_task(
-            self._keywords_fts_search(
+            self.reader.keywords_search(
                 lex_queries=expanded_query.keywords,
                 source_item_ids=source_item_ids,
                 limit=options.fts_k,
@@ -455,7 +392,9 @@ class HybridSearchService:
             )
 
         all_vector_ids = [r.vector_id for group in vector_results for r in group]
-        mapping = await self._get_chunk_ids_by_vector_ids(vector_ids=all_vector_ids)
+        mapping = await self.reader.get_chunk_ids_by_vector_ids(
+            vector_ids=all_vector_ids, source_item_ids=source_item_ids
+        )
         # 第一组向量来自假设文档，其余各组来自改写问题
         vector_ranked_lists = [
             RankedList(
@@ -472,6 +411,7 @@ class HybridSearchService:
 
         # 4.4 执行 RRF rank 以及可选的 rerank
         hit_results = await self._rrf_fetch_and_rerank(
+            source_item_ids=source_item_ids,
             query=query,
             ranked_lists=all_ranked_lists,
             options=options,

@@ -49,6 +49,7 @@ from app.services.chat import (
     ContextBuilder,
     GenerationRegistry,
 )
+from app.rag.storage import SQLiteSearchReader
 from app.services.search import HybridSearchService, RAGRetrievalService
 from app.services.model_profiles import ModelProfileService
 from app.services.indexing import SourceItemIndexingService
@@ -291,11 +292,12 @@ async def _initialize_services(
     app.state.compaction_service = compaction_service
 
     hybrid_search_service = HybridSearchService(
-        session_factory=session_factory,
+        reader=SQLiteSearchReader(
+            session_factory=session_factory, fts_provider=fts_search_provider
+        ),
         vector_db=vector_db,
         query_expander=query_expander,
         embedding=embedding_provider,
-        fts_provider=fts_search_provider,
         rerank_provider=rerank_provider,
     )
     app.state.hybrid_search_service = hybrid_search_service

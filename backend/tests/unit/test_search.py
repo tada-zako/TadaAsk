@@ -3,10 +3,16 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.constants import ChatMessageRole, SearchMode, SourceType
+from app.core.constants import (
+    ChatMessageRole,
+    SearchMode,
+    SourceItemProcessStatus,
+    SourceType,
+)
 from app.db.models import ChatMessage, DocumentChunk, Source, SourceItem
 from app.rag.search.models import HybridSearchOptions, SearchHit, SearchSourceRef
 from app.rag import FTSResult, QueryExpander
+from app.rag.storage import SQLiteSearchReader
 from app.services.search.hybrid_search import (
     HybridSearchService,
     RankedList,
@@ -69,6 +75,7 @@ async def create_search_data(
     item = SourceItem(
         source_id=source.id,
         item_key="document.txt",
+        status=SourceItemProcessStatus.COMPLETED,
         title="Document title",
         filename="document.txt",
         storage_key="documents/document.txt",
@@ -117,11 +124,10 @@ def build_search_service(
     session_factory, vector_db, fts, rerank
 ) -> HybridSearchService:
     return HybridSearchService(
-        session_factory=session_factory,
+        reader=SQLiteSearchReader(session_factory=session_factory, fts_provider=fts),
         vector_db=vector_db,
         query_expander=QueryExpander(cache_enabled=False),
         embedding=FakeEmbeddingProvider(),
-        fts_provider=fts,
         rerank_provider=rerank,
     )
 
