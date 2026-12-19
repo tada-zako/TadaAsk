@@ -32,7 +32,9 @@ from app.services.chat import (
 )
 from app.services.indexing import SourceItemIndexingService
 from app.services.jobs import RAGJobManager
-from app.services.search import HybridSearchService, RAGRetrievalService
+from app.rag.storage import SQLiteSearchReader
+from app.rag.search import HybridSearch
+from app.services.search import RAGRetrievalService
 from app.services.sources import WebCrawlSyncService
 from app.storage.base import LocalFileStorage
 from tests.helpers import (
@@ -159,12 +161,13 @@ def runtime_overrides(
         session_factory=session_factory,
         token_counter=fake_token_counter,
     )
-    hybrid_search_service = HybridSearchService(
-        session_factory=session_factory,
+    hybrid_search_service = HybridSearch(
+        reader=SQLiteSearchReader(
+            session_factory=session_factory, fts_provider=fts_provider
+        ),
         vector_db=fake_vector_db,
         query_expander=query_expander,
         embedding=fake_embedding,
-        fts_provider=fts_provider,
         rerank_provider=fake_rerank,
     )
     rag_retrieval_service = RAGRetrievalService(

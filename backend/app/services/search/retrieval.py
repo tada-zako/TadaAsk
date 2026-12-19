@@ -2,13 +2,13 @@ import time
 
 from loguru import logger
 
-from .hybrid_search import HybridSearchService, SearchSourceRef
 from ..schemas import RAGRetrievalResult
 from ..utils import TokenBudget
 from app.rag import StandaloneQueryRewriter
 from app.providers import CITATION_MARKER_TEMPLATE, Message, StructuredCompleter
 from app.db.models import ChatMessage
-from app.db.schemas import HybridSearchOptions, RAGSnapshotItem, RAGSnapshot
+from app.rag.search import HybridSearch, HybridSearchOptions, SearchSourceRef
+from app.db.schemas import RAGSnapshotItem, RAGSnapshot
 from app.core.constants import ChatMessageRole
 from app.utils import TokenCounter
 
@@ -22,7 +22,7 @@ class RAGRetrievalService:
     def __init__(
         self,
         *,
-        hybrid_search_service: HybridSearchService,
+        hybrid_search_service: HybridSearch,
         token_counter: TokenCounter,
     ):
         self.hybrid_search_service = hybrid_search_service
@@ -97,6 +97,7 @@ class RAGRetrievalService:
         rag_options: HybridSearchOptions,
         completer: StructuredCompleter,
         token_budget: TokenBudget,
+        standalone_enabled: bool = False,
     ) -> RAGRetrievalResult:
         """
         处理 Chat 场景的 RAG 检索请求
@@ -106,13 +107,13 @@ class RAGRetrievalService:
         retrieval_log = logger.bind(source_count=len(sources))
         retrieval_log.bind(
             source_item_count=source_item_count,
-            standalone_enabled=rag_options.standalone_enabled,
+            standalone_enabled=standalone_enabled,
         ).info("RAG retrieval started")
         retrieval_query = user_query
         standalone_query = None
 
         # 判断是否需要进行独立查询改写
-        if rag_options.standalone_enabled:
+        if standalone_enabled:
             # 构建改写上下文
             standalone_context = self._build_standalone_context(
                 user_query=user_query,
@@ -144,7 +145,7 @@ class RAGRetrievalService:
         blocks: list[str] = []
         snapshot_items: list[RAGSnapshotItem] = []
 
-        for index, result in enumerate(search_results):
+        for citation_id, result in enumerate(search_results.hits, start=1):
             """
             构建的 blocks 示例：
             [[citation:1]] Document Title / Section Header
@@ -153,7 +154,6 @@ class RAGRetrievalService:
             Document2 content...
             ...
             """
-            citation_id = index + 1
             title = result.title or result.filename
             citation_marker = CITATION_MARKER_TEMPLATE.format(citation_id=citation_id)
             header = f"{citation_marker} {title}"

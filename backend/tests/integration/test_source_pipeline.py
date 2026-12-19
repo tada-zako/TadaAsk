@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.constants import SearchMode, SourceType
 from app.crud import SourceCRUD
 from app.db.models import DocumentChunk, DocumentContent
-from app.db.schemas import HybridSearchOptions, SourceCreate
-from app.services.search import SearchSourceRef
+from app.db.schemas import SourceCreate
+from app.rag.search import HybridSearchOptions, SearchSourceRef
 from app.services.sources import (
     SourceItemService,
     SourceItemUploadService,
@@ -113,7 +113,7 @@ async def test_local_file_source_pipeline_indexes_searches_and_cleans_up(
         options=HybridSearchOptions(mode=SearchMode.FAST, top_k=1),
         completer=FakeCompleter(),
     )
-    assert [result.source_item_id for result in results] == [indexed_item.id]
+    assert [result.source_item_id for result in results.hits] == [indexed_item.id]
 
     # ----- 测试 SourceItem 清理逻辑 -----
     async with session_factory() as session:
