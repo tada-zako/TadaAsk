@@ -1,6 +1,6 @@
 from typing import Sequence
 
-from sqlalchemy import select, func, delete, insert, update
+from sqlalchemy import select, func, update
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,7 +10,6 @@ from app.db.schemas import (
     SourceUpdate,
     SourceWithItemsCount,
     SourceItemInternal,
-    DocumentChunkInternal,
     DocumentContentInternal,
 )
 from app.core.constants import SourceItemProcessStatus, SourceProcessStatus
@@ -508,30 +507,3 @@ class SourceCRUD:
         else:
             new_content = DocumentContent(**content_data.model_dump())
             source_item.document_content = new_content
-
-    # =====================
-    # DocumentChunk 相关操作
-    # =====================
-    async def bulk_insert_document_chunks(
-        self, chunks_data: list[DocumentChunkInternal]
-    ):
-        """批量插入 DocumentChunk 记录"""
-        if not chunks_data:
-            return
-
-        chunk_dicts = [chunk_data.model_dump() for chunk_data in chunks_data]
-        await self.session.execute(
-            insert(DocumentChunk),
-            chunk_dicts,
-        )
-
-    async def delete_document_chunks_by_source_item_id(
-        self, source_item_id: int
-    ) -> int:
-        """根据数据项 ID 删除关联的 DocumentChunk 记录，返回删除的记录数量"""
-        stmt = delete(DocumentChunk).where(
-            DocumentChunk.source_item_id == source_item_id
-        )
-        result = await self.session.execute(stmt)
-        # NOTE: 这里的 rowcount 未验证；尚不确定 result 确实存在 rowcount 属性
-        return result.rowcount  # type: ignore

@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.constants import CrawlEntryType, SourceType
 from app.core.exceptions import SourceCreateConflictError
 from app.crud import SourceCRUD
-from app.db.models import Source, SourceItem
-from app.db.schemas import DocumentChunkInternal, SourceCreate, WebCrawlConfig
+from app.db.models import DocumentChunk, Source, SourceItem
+from app.db.schemas import SourceCreate, WebCrawlConfig
 from app.services.sources.file_upload import SourceItemUploadService
 from app.services.sources.source import SourceService
 from app.services.sources.source_item import SourceItemService
@@ -56,7 +56,9 @@ async def test_source_creation_normalizes_crawl_scope_and_detects_name_conflict(
     db_session: AsyncSession, fake_vector_db: FakeVectorDatabase, file_storage: object
 ) -> None:
     service = SourceService(
-        source_crud=SourceCRUD(db_session), vector_db=fake_vector_db, file_storage=file_storage  # type: ignore[arg-type]
+        source_crud=SourceCRUD(db_session),
+        vector_db=fake_vector_db,
+        file_storage=file_storage,  # type: ignore[arg-type]
     )
     data = SourceCreate(
         sourceName="docs",
@@ -82,7 +84,8 @@ async def test_file_upload_persists_each_item_and_storage_failure_prevents_datab
 ) -> None:
     source = await create_source(db_session)
     upload_service = SourceItemUploadService(
-        source_crud=SourceCRUD(db_session), file_storage=file_storage  # type: ignore[arg-type]
+        source_crud=SourceCRUD(db_session),
+        file_storage=file_storage,  # type: ignore[arg-type]
     )
     uploads = [
         UploadFile(filename="notes.txt", file=BytesIO(b"same file")),
@@ -122,26 +125,27 @@ async def test_source_item_rename_download_delete_and_source_cleanup(
     await file_storage.save_file(item.storage_key, b"contents")  # type: ignore[union-attr]
     fake_vector_db.create_collection(source.collection_name)
     fake_vector_db.add_data_to_collection(source.collection_name, ["vector-1"], [], [])
-    # 让删除服务查询到关联向量 ID。
-    await SourceCRUD(db_session).bulk_insert_document_chunks(
-        [
-            DocumentChunkInternal(
-                source_item_id=item.id,
-                vector_id="vector-1",
-                chunk_index=0,
-                chunk_hash="hash",
-                chunk_content="contents",
-                chunk_tokens="contents",
-                chunk_pos=0,
-            )
-        ]
+    db_session.add(
+        DocumentChunk(
+            source_item_id=item.id,
+            vector_id="vector-1",
+            chunk_index=0,
+            chunk_hash="hash",
+            chunk_content="contents",
+            chunk_tokens="contents",
+            chunk_pos=0,
+        )
     )
     await db_session.commit()
 
     item_service = SourceItemService(
-        source_crud=SourceCRUD(db_session), vector_db=fake_vector_db, file_storage=file_storage  # type: ignore[arg-type]
+        source_crud=SourceCRUD(db_session),
+        vector_db=fake_vector_db,
+        file_storage=file_storage,  # type: ignore[arg-type]
     )
-    renamed = await item_service.rename_source_item(source=source, source_item=item, title="renamed.txt")
+    renamed = await item_service.rename_source_item(
+        source=source, source_item=item, title="renamed.txt"
+    )
     download = await item_service.get_download_info(source=source, source_item=item)
     deleted = await item_service.delete_source_item(source=source, source_item=item)
 
@@ -150,10 +154,14 @@ async def test_source_item_rename_download_delete_and_source_cleanup(
     assert deleted.deleted_vector_count == 1
     assert deleted.file_deleted
 
-    remaining = await create_item(db_session, source=source, storage_key="files/remaining.txt")
+    remaining = await create_item(
+        db_session, source=source, storage_key="files/remaining.txt"
+    )
     await file_storage.save_file(remaining.storage_key, b"remaining")  # type: ignore[union-attr]
     cleanup = await SourceService(
-        source_crud=SourceCRUD(db_session), vector_db=fake_vector_db, file_storage=file_storage  # type: ignore[arg-type]
+        source_crud=SourceCRUD(db_session),
+        vector_db=fake_vector_db,
+        file_storage=file_storage,  # type: ignore[arg-type]
     ).delete_source(source=source)
 
     assert cleanup.deleted_source_item_count == 1
