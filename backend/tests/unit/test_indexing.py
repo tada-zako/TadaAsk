@@ -9,7 +9,9 @@ from app.core.exceptions import DocumentPausedException
 from app.crud import SourceCRUD
 from app.db.models import DocumentChunk, DocumentContent, Source, SourceItem
 from app.ingestion import ParsedDocument, ParsedSection
-from app.services.indexing.chunk_index_writer import DocumentChunkIndexWriter, generate_vector_id
+from app.rag.indexing import DocumentIndexer, IndexProgress, IndexStage, IndexTarget
+from app.rag.indexing.indexer import generate_vector_id
+from app.rag.storage import SQLiteIndexStore
 from app.services.indexing.source_item_indexing import SourceItemIndexingService
 from tests.helpers import FakeEmbeddingProvider, FakeTextSplitter, FakeVectorDatabase
 
@@ -54,26 +56,39 @@ async def test_claim_source_item_is_exclusive(db_session: AsyncSession) -> None:
     source, item = await create_source_item(db_session)
     crud = SourceCRUD(db_session)
 
-    assert await crud.claim_source_item_for_ingest(source_uid=source.uid, source_item_uid=item.uid)
-    assert not await crud.claim_source_item_for_ingest(source_uid=source.uid, source_item_uid=item.uid)
+    assert await crud.claim_source_item_for_ingest(
+        source_uid=source.uid, source_item_uid=item.uid
+    )
+    assert not await crud.claim_source_item_for_ingest(
+        source_uid=source.uid, source_item_uid=item.uid
+    )
 
 
 @pytest.mark.asyncio
-async def test_chunk_writer_persists_sections_pages_vectors_and_replaces_old_index(
+async def test_document_indexer_persists_sections_pages_vectors_and_replaces_old_index(
     db_session: AsyncSession,
+    session_factory,
 ) -> None:
     source, item = await create_source_item(db_session)
+    await db_session.commit()
+    target = IndexTarget(
+        source_item_id=item.id,
+        collection_name=source.collection_name,
+        filename=item.filename,
+    )
     vector_db = FakeVectorDatabase()
     vector_db.create_collection(source.collection_name)
-    writer = DocumentChunkIndexWriter(
-        source_crud=SourceCRUD(db_session),
+    indexer = DocumentIndexer(
+        store=SQLiteIndexStore(session_factory=session_factory),
         vector_db=vector_db,
         text_splitter=FakeTextSplitter(chunk_size=6),
         embedding=FakeEmbeddingProvider(),
-        fts_provider=FakeFTSProvider(),
+        tokenize_for_index=FakeFTSProvider().tokenize_for_index,
     )
     document = ParsedDocument(
-        text="abcdefghi", title="doc", source_type=SourceType.LOCAL_FILE,
+        text="abcdefghi",
+        title="doc",
+        source_type=SourceType.LOCAL_FILE,
         page_boundaries=[(0, 6), (6, 20)],
         sections=[
             ParsedSection(start=0, header="First", anchor="#first", level=1),
@@ -81,17 +96,20 @@ async def test_chunk_writer_persists_sections_pages_vectors_and_replaces_old_ind
         ],
     )
 
-    events = await collect_events(
-        writer.index_parsed_document(
-            source=source,
-            source_item=item,
-            parsed_doc=document,
-        )
-    )
-    await db_session.commit()
-    rows = (await db_session.execute(select(DocumentChunk).order_by(DocumentChunk.chunk_index))).scalars().all()
-
-    assert len(events) == 3
+    events = await collect_events(indexer.index(target=target, document=document))
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(DocumentChunk).order_by(DocumentChunk.chunk_index)
+            )
+        ).all()
+    assert events == [
+        IndexProgress(stage=IndexStage.SPLITTING),
+        IndexProgress(stage=IndexStage.PREPARING, total_batches=1),
+        IndexProgress(
+            stage=IndexStage.BATCH_WRITTEN, total_batches=1, completed_batches=1
+        ),
+    ]
     assert [row.vector_id for row in rows] == [
         generate_vector_id(item.id, 0),
         generate_vector_id(item.id, 1),
@@ -105,23 +123,20 @@ async def test_chunk_writer_persists_sections_pages_vectors_and_replaces_old_ind
         "section_level": 1,
         "origin_url": None,
     }
-    assert set(vector_db.collections[source.collection_name]) == {row.vector_id for row in rows}
+    assert set(vector_db.collections[source.collection_name]) == {
+        row.vector_id for row in rows
+    }
 
-    await collect_events(
-        writer.index_parsed_document(
-            source=source,
-            source_item=item,
-            parsed_doc=ParsedDocument(
-                text="new",
-                title="doc",
-                source_type=SourceType.LOCAL_FILE,
-            ),
-        )
+    replacement = ParsedDocument(
+        text="new", title="doc", source_type=SourceType.LOCAL_FILE
     )
-    await db_session.commit()
-    rows = (await db_session.execute(select(DocumentChunk))).scalars().all()
+    await collect_events(indexer.index(target=target, document=replacement))
+    async with session_factory() as session:
+        rows = (await session.scalars(select(DocumentChunk))).all()
     assert [row.chunk_content for row in rows] == ["new"]
-    assert set(vector_db.collections[source.collection_name]) == {generate_vector_id(item.id, 0)}
+    assert set(vector_db.collections[source.collection_name]) == {
+        generate_vector_id(item.id, 0)
+    }
 
 
 @pytest.mark.asyncio
@@ -129,7 +144,9 @@ async def test_pause_checkpoint_and_resume_restore_terminal_status(
     session_factory, file_storage, fake_vector_db, fake_text_splitter, fake_embedding
 ) -> None:
     async with session_factory() as session:
-        source, item = await create_source_item(session, status=SourceItemProcessStatus.PAUSE_REQUESTED)
+        source, item = await create_source_item(
+            session, status=SourceItemProcessStatus.PAUSE_REQUESTED
+        )
         await session.commit()
     service = SourceItemIndexingService(
         session_factory=session_factory,
@@ -182,7 +199,11 @@ async def test_ingest_failure_marks_item_failed(
         fts_provider=FakeFTSProvider(),
     )
 
-    events = await collect_events(service._process_single_document(source_uid=source.uid, source_item_uid=item.uid))
+    events = await collect_events(
+        service._process_single_document(
+            source_uid=source.uid, source_item_uid=item.uid
+        )
+    )
 
     assert events[-1].source_item_status == SourceItemProcessStatus.FAILED  # type: ignore[attr-defined]
     async with session_factory() as session:
