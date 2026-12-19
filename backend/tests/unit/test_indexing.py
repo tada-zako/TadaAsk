@@ -152,10 +152,13 @@ async def test_pause_checkpoint_and_resume_restore_terminal_status(
         session_factory=session_factory,
         file_storage=file_storage,
         file_parser_factory=object(),
-        vector_db=fake_vector_db,
-        text_splitter=fake_text_splitter,
-        embedding=fake_embedding,
-        fts_provider=FakeFTSProvider(),
+        indexer=DocumentIndexer(
+            store=SQLiteIndexStore(session_factory=session_factory),
+            vector_db=fake_vector_db,
+            text_splitter=fake_text_splitter,
+            embedding=fake_embedding,
+            tokenize_for_index=FakeFTSProvider().tokenize_for_index,
+        ),
     )
 
     with pytest.raises(DocumentPausedException, match="paused by user request"):
@@ -193,10 +196,13 @@ async def test_ingest_failure_marks_item_failed(
         session_factory=session_factory,
         file_storage=file_storage,
         file_parser_factory=object(),
-        vector_db=fake_vector_db,
-        text_splitter=fake_text_splitter,
-        embedding=fake_embedding,
-        fts_provider=FakeFTSProvider(),
+        indexer=DocumentIndexer(
+            store=SQLiteIndexStore(session_factory=session_factory),
+            vector_db=fake_vector_db,
+            text_splitter=fake_text_splitter,
+            embedding=fake_embedding,
+            tokenize_for_index=FakeFTSProvider().tokenize_for_index,
+        ),
     )
 
     events = await collect_events(

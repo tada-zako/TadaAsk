@@ -156,7 +156,8 @@ class TadaAskRuntime:
         from app.utils import embedding_tokenizer_factory
         from app.rag.utils.fts_tokenizer import JiebaFTSTokenizer
         from app.services.indexing import SourceItemIndexingService
-        from app.rag.storage import SQLiteSearchReader
+        from app.rag.indexing import DocumentIndexer
+        from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
         from app.rag.search import HybridSearch
 
         async_session = resources.database.session_factory
@@ -189,10 +190,13 @@ class TadaAskRuntime:
             session_factory=async_session,
             file_storage=file_storage,
             file_parser_factory=create_default_file_parser_factory(),
-            vector_db=vector_db,
-            text_splitter=text_splitter,
-            embedding=embedding,
-            fts_provider=fts_provider,
+            indexer=DocumentIndexer(
+                store=SQLiteIndexStore(session_factory=async_session),
+                vector_db=vector_db,
+                text_splitter=text_splitter,
+                embedding=embedding,
+                tokenize_for_index=fts_provider.tokenize_for_index,
+            ),
         )
         search_service = HybridSearch(
             reader=SQLiteSearchReader(
@@ -296,7 +300,7 @@ class TadaAskRuntime:
         """Create Source/SourceItems through App services and index the corpus."""
         from fastapi import UploadFile
 
-        from app.core.constants import SourceType
+        from app.core.constants import RAGSyncEventType, SourceType
         from app.crud import SourceCRUD
         from app.db.schemas import SourceBase
         from app.services.sources import SourceItemUploadService, SourceService
@@ -351,15 +355,20 @@ class TadaAskRuntime:
             source_uid=str(source_ref["uid"]),
             source_item_uids=[str(item["uid"]) for item in item_by_document.values()],
         ):
-            if event.counters is not None:
+            if event.event == RAGSyncEventType.SYNC_COMPLETE:
                 final_counters = event.counters
-        if final_counters is None or final_counters.failed:
-            failed = (
-                final_counters.failed if final_counters is not None else len(documents)
-            )
+
+        expected = len(documents)
+        if (
+            final_counters is None
+            or final_counters.completed != expected
+            or final_counters.failed
+            or final_counters.paused
+            or final_counters.skipped
+        ):
             raise RuntimeError(
-                f"benchmark document indexing failed: {failed} document(s); "
-                "rebuild the workspace before retrying"
+                f"benchmark document indexing incomplete: expected={expected}, "
+                f"counters={final_counters}. Rebuild the workspace before retrying"
             )
 
         index = {"source": source_ref, "documents": item_by_document}

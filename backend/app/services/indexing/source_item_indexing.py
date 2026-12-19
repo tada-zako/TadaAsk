@@ -8,14 +8,7 @@ from dataclasses import dataclass, asdict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from loguru import logger
 
-from . import DocumentChunkIndexWriter
-
-from app.rag import (
-    VectorDatabase,
-    TextSplitter,
-    EmbeddingProvider,
-    FTSProvider,
-)
+from app.rag.indexing import DocumentIndexer, IndexTarget, IndexProgress, IndexStage
 from app.ingestion import ParsedDocument, ParsedSection
 from app.ingestion.parser import FileParserFactory
 from app.storage import FileStorage
@@ -43,6 +36,48 @@ class WorkerDone:
     source_item_uid: str
 
 
+def _to_index_event(
+    progress: IndexProgress, *, source_uid: str, source_item_uid: str
+) -> RAGSyncEvent:
+    stage = IngestStage.PROCESSING_CHUNKS
+    match progress.stage:
+        case IndexStage.SPLITTING:
+            stage = IngestStage.SPLITTING
+            fraction = 0.3
+            message = "Splitting document into chunks"
+        case IndexStage.PREPARING:
+            fraction = 0.5
+            message = "Processing document chunks"
+        case IndexStage.BATCH_WRITTEN:
+            completed = progress.completed_batches
+            total = progress.total_batches
+            assert total is not None and total > 0
+            fraction = 0.5 + completed / total * 0.4
+            message = f"Processed chunk batch {completed}/{total}"
+    return RAGSyncEvent(
+        event=RAGSyncEventType.ITEM_PROGRESS,
+        source_uid=source_uid,
+        source_item_uid=source_item_uid,
+        source_item_status=SourceItemProcessStatus.PROCESSING,
+        ingest_stage=stage,
+        item_progress=fraction,
+        message=message,
+    )
+
+
+def _skipped_event(
+    source_uid: str, source_item_uid: str, status: SourceItemProcessStatus
+) -> RAGSyncEvent:
+    return RAGSyncEvent(
+        event=RAGSyncEventType.ITEM_SKIPPED,
+        source_uid=source_uid,
+        source_item_uid=source_item_uid,
+        source_item_status=status,
+        ingest_stage=IngestStage.SKIPPED,
+        message=f"Document skipped due to status: {status}",
+    )
+
+
 class SourceItemIndexingService:
     def __init__(
         self,
@@ -50,34 +85,12 @@ class SourceItemIndexingService:
         session_factory: async_sessionmaker[AsyncSession],
         file_storage: FileStorage,
         file_parser_factory: FileParserFactory,
-        vector_db: VectorDatabase,
-        text_splitter: TextSplitter,
-        embedding: EmbeddingProvider,
-        fts_provider: FTSProvider,
-    ):
-        """具体的参数由依赖注入"""
-        self.session_factory = session_factory  # worker 内部自己创建 session，避免跨线程/协程共享 session 导致的问题
+        indexer: DocumentIndexer,
+    ) -> None:
+        self.session_factory = session_factory
         self.file_storage = file_storage
         self.file_parser_factory = file_parser_factory
-        self.vector_db = vector_db
-        self.text_splitter = text_splitter
-        self.embedding = embedding
-        self.fts_provider = fts_provider
-
-    def _new_document_index_service(
-        self, source_crud: SourceCRUD
-    ) -> DocumentChunkIndexWriter:
-        """
-        内部创建 document_index service；
-        每个 worker 使用一个单独的实例，避免依赖注入的 session 跨线程/协程共享问题
-        """
-        return DocumentChunkIndexWriter(
-            source_crud=source_crud,
-            vector_db=self.vector_db,
-            text_splitter=self.text_splitter,
-            embedding=self.embedding,
-            fts_provider=self.fts_provider,
-        )
+        self.indexer = indexer
 
     async def request_pause_ingest(
         self,
@@ -87,8 +100,6 @@ class SourceItemIndexingService:
         source_items: list[SourceItem],
     ) -> list[IngestPausedResponse]:
         """批量请求暂停文档处理。"""
-        # TODO (important!): 由于 sqlite 写锁存在，
-        # 现有的 pause 有较大的锁死风险，属于危险操作
         processing_uids = [
             item.uid
             for item in source_items
@@ -257,7 +268,7 @@ class SourceItemIndexingService:
         # NOTE: document_ingest 内部创建 AsyncSession，避免跨线程/协程共享 session 导致的问题
         async with self.session_factory() as session:
             source_crud = SourceCRUD(session)
-            document_index_service = self._new_document_index_service(source_crud)
+            claimed_item_id: int | None = None
 
             try:
                 (
@@ -273,16 +284,12 @@ class SourceItemIndexingService:
                 await session.commit()
 
                 if not should_process:
-                    yield RAGSyncEvent(
-                        event=RAGSyncEventType.ITEM_SKIPPED,
-                        source_uid=source.uid,
-                        source_item_uid=source_item.uid,
-                        source_item_status=source_item.status,
-                        ingest_stage=IngestStage.SKIPPED,
-                        message=f"Document skipped due to status: {source_item.status}",
+                    yield _skipped_event(
+                        source_uid, source_item_uid, source_item.status
                     )
                     return
 
+                claimed_item_id = source_item.id
                 item_started_at = time.perf_counter()
                 logger.bind(event="rag.ingest.item.started").info(
                     "Document ingest started"
@@ -326,33 +333,44 @@ class SourceItemIndexingService:
                 logger.bind(
                     content_source=content_source,
                 ).info("Document content prepared")
-                # 解析内容落库后先提交，避免分块/向量化期间长期持有 SQLite 写锁。
+                # 解析内容落库后先提交，避免分块/向量化期间长期持有 SQLite 写锁
                 await session.commit()
 
-                # 1.2 暂停请求检查
-                await self._pause_checkpoint(source_item_id=source_item.id)
-
-                # 2. 处理解析结果，进行分块、FTS 分词、向量化并入库
-                async for event in document_index_service.index_parsed_document(
-                    source=source,
-                    source_item=source_item,
-                    parsed_doc=parsed_doc,
+                target = IndexTarget(
+                    source_item_id=source_item.id,
+                    collection_name=source.collection_name,
+                    filename=source_item.filename,
+                    origin_url=source_item.origin_url,
+                )
+                await self._pause_checkpoint(source_item_id=target.source_item_id)
+                async for progress in self.indexer.index(
+                    target=target,
+                    document=parsed_doc,
                     checkpoint=lambda: self._pause_checkpoint(
-                        source_item_id=source_item.id
+                        source_item_id=target.source_item_id
                     ),
                 ):
-                    yield event
-
-                # 2.1 索引清理和各批次已提交，此时检查暂停不会持有索引写事务
-                await self._pause_checkpoint(source_item_id=source_item.id)
-
-                # 3. 胜利宣言
-                await self._mark_item_status(
-                    session=session,
-                    source_crud=source_crud,
-                    source_item=source_item,
-                    status=SourceItemProcessStatus.COMPLETED,
+                    yield _to_index_event(
+                        progress,
+                        source_uid=source_uid,
+                        source_item_uid=source_item_uid,
+                    )
+                await self._pause_checkpoint(source_item_id=target.source_item_id)
+                completed = await source_crud.try_complete_source_item(
+                    source_item_id=target.source_item_id,
                 )
+                if not completed:
+                    # 先撤销本 worker 的写入权，再结束事务并从独立会话取最新状态
+                    claimed_item_id = None
+                    await session.rollback()
+                    actual = await self._read_status_or_pause(
+                        source_item_id=target.source_item_id
+                    )
+                    yield _skipped_event(source_uid, source_item_uid, actual)
+                    return
+
+                await session.commit()
+                claimed_item_id = None
                 logger.bind(
                     event="rag.ingest.item.completed",
                     duration_ms=round(
@@ -373,9 +391,6 @@ class SourceItemIndexingService:
                 )
 
             except DocumentPausedException:
-                # 暂停应该确保文档处理被提交
-                await session.commit()
-
                 yield RAGSyncEvent(
                     event=RAGSyncEventType.ITEM_PAUSED,
                     source_uid=source_uid,
@@ -391,31 +406,33 @@ class SourceItemIndexingService:
                     error_id=error_id,
                 ).opt(exception=exc).error("Document ingest failed")
 
+                failed_status = None
                 try:
-                    await session.commit()
-                except Exception:
-                    # 避免是由于 session 本身异常
                     await session.rollback()
-
-                # 确保 source_item 被绑定
-                refetched_item = (
-                    await source_crud.get_source_item_by_uid_for_source_uid(
-                        source_uid=source_uid, item_uid=source_item_uid
+                    if (
+                        claimed_item_id is not None
+                        and await source_crud.try_fail_source_item(
+                            source_item_id=claimed_item_id
+                        )
+                    ):
+                        await session.commit()
+                        failed_status = SourceItemProcessStatus.FAILED
+                except Exception:
+                    logger.bind(error_id=error_id).exception(
+                        "Could not persist document failure"
                     )
-                )
-                if refetched_item:
-                    await self._mark_item_status(
-                        session=session,
-                        source_crud=source_crud,
-                        source_item=refetched_item,
-                        status=SourceItemProcessStatus.FAILED,
-                    )
+                    try:
+                        await session.rollback()
+                    except Exception:
+                        logger.bind(error_id=error_id).exception(
+                            "Could not roll back document failure"
+                        )
 
                 yield RAGSyncEvent(
                     event=RAGSyncEventType.ITEM_FAILED,
                     source_uid=source_uid,
                     source_item_uid=source_item_uid,
-                    source_item_status=SourceItemProcessStatus.FAILED,
+                    source_item_status=failed_status,
                     ingest_stage=IngestStage.FAILED,
                     message="Document ingest failed",
                     error="Document ingest failed",
@@ -553,18 +570,6 @@ class SourceItemIndexingService:
             filename=source_item.filename,
         )
 
-    async def _mark_item_status(
-        self,
-        *,
-        session: AsyncSession,
-        source_crud: SourceCRUD,
-        source_item: SourceItem,
-        status: SourceItemProcessStatus,
-    ) -> None:
-        """更新 SourceItem 状态的通用方法"""
-        await source_crud.update_source_item_status(source_item, status)
-        await session.commit()
-
     def _restore_sections(self, metadata: dict) -> list[ParsedSection] | None:
         """从 DocumentContent metadata 中恢复章节信息"""
         sections = metadata.get("sections") or []
@@ -580,35 +585,25 @@ class SourceItemIndexingService:
         return [(int(start), int(end)) for start, end in boundaries]
 
     async def _pause_checkpoint(self, *, source_item_id: int) -> None:
-        """暂停检查点"""
-        paused_uid: str | None = None
+        await self._read_status_or_pause(source_item_id=source_item_id)
 
-        # NOTE: _pause_checkpoint 创建独立的 session,
-        # 确保数据库读取到的状态是最新的
-        async with self.session_factory() as session:
-            source_crud = SourceCRUD(session)
-            source_item = await source_crud.get_source_item_by_id(source_item_id)
-
-            if not source_item:
-                raise ValueError("Source item not found")
-
-            if source_item.status == SourceItemProcessStatus.PAUSE_REQUESTED:
-                # 更新状态为 PAUSED，触发暂停事件
-                await self._mark_item_status(
-                    session=session,
-                    source_crud=source_crud,
-                    source_item=source_item,
-                    status=SourceItemProcessStatus.PAUSED,
-                )
-                paused_uid = source_item.uid
-
-        # 在 session 上下文之外 raise DocumentPausedException，
-        # 避免 session 内部异常，导致 PAUSED 状态未正确提交到数据库
-        if paused_uid:
-            logger.bind(
-                event="rag.ingest.item.paused",
-                source_item_uid=paused_uid,
-            ).info("Document ingest paused")
-            raise DocumentPausedException(
-                f"Document {paused_uid} paused by user request"
+    async def _read_status_or_pause(
+        self, *, source_item_id: int
+    ) -> SourceItemProcessStatus:
+        while True:
+            async with self.session_factory() as session:
+                crud = SourceCRUD(session)
+                item = await crud.get_source_item_by_id(source_item_id)
+                if item is None:
+                    raise ValueError("Source item not found")
+                if item.status != SourceItemProcessStatus.PAUSE_REQUESTED:
+                    return item.status
+                uid = item.uid
+                if not await crud.try_pause_source_item(source_item_id=source_item_id):
+                    # 其他操作已改变状态，退出事务后重新读取
+                    continue
+                await session.commit()
+            logger.bind(event="rag.ingest.item.paused", source_item_uid=uid).info(
+                "Document ingest paused"
             )
+            raise DocumentPausedException(f"Document {uid} paused by user request")

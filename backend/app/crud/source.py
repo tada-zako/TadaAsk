@@ -402,6 +402,45 @@ class SourceCRUD:
         result = await self.session.execute(stmt)
         return result.rowcount == 1  # type: ignore[attr-defined]
 
+    async def _try_transition_item(
+        self,
+        source_item_id: int,
+        allowed: tuple[SourceItemProcessStatus, ...],
+        status: SourceItemProcessStatus,
+    ) -> bool:
+        stmt = (
+            update(SourceItem)
+            .where(SourceItem.id == source_item_id, SourceItem.status.in_(allowed))
+            .values(status=status)
+            .execution_options(synchronize_session=False)
+        )
+        result = await self.session.execute(stmt)
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
+    async def try_complete_source_item(self, *, source_item_id: int) -> bool:
+        return await self._try_transition_item(
+            source_item_id,
+            (SourceItemProcessStatus.PROCESSING,),
+            SourceItemProcessStatus.COMPLETED,
+        )
+
+    async def try_pause_source_item(self, *, source_item_id: int) -> bool:
+        return await self._try_transition_item(
+            source_item_id,
+            (SourceItemProcessStatus.PAUSE_REQUESTED,),
+            SourceItemProcessStatus.PAUSED,
+        )
+
+    async def try_fail_source_item(self, *, source_item_id: int) -> bool:
+        return await self._try_transition_item(
+            source_item_id,
+            (
+                SourceItemProcessStatus.PROCESSING,
+                SourceItemProcessStatus.PAUSE_REQUESTED,
+            ),
+            SourceItemProcessStatus.FAILED,
+        )
+
     async def list_vector_ids_by_source_item_id(
         self, source_item_id: int
     ) -> Sequence[str]:
