@@ -203,20 +203,41 @@ export const useSourceStore = defineStore("console-source", () => {
     return await withMutation(
       t("sources.service.errors.pauseItems"),
       async () => {
-        markSourceItemsStatus(sourceUid, sourceItemUids, "pause_requested");
+        const missing = new Set(sourceItemUids);
+        // SSE 更新会替换条目对象，晚到的回执和刷新结果只应用到未变更的条目
+        const before = new Map(
+          getSourceItems(sourceUid).map((item) => [item.uid, item]),
+        );
+        const unchanged = (uid: string) =>
+          getSourceItems(sourceUid).find((item) => item.uid === uid) ===
+          before.get(uid);
+
         const pausedItems = await pauseSourceItemsRequest(
           sourceUid,
           sourceItemUids,
         );
-
-        for (const item of pausedItems) {
-          patchSourceItemStatus(
-            sourceUid,
-            item.sourceItemUid,
-            item.processStatus,
-          );
+        for (const { sourceItemUid, processStatus } of pausedItems) {
+          if (missing.delete(sourceItemUid) && unchanged(sourceItemUid)) {
+            patchSourceItemStatus(sourceUid, sourceItemUid, processStatus);
+          }
         }
 
+        if (missing.size) {
+          try {
+            const items = await loadSourceItemsRequest(sourceUid);
+            for (const uid of missing) {
+              if (!unchanged(uid)) continue;
+              const item = items.find((entry) => entry.uid === uid);
+              if (item) patchSourceItem(sourceUid, item);
+              else removeSourceItemFromState(sourceUid, uid);
+            }
+          } catch (error) {
+            errorMessage.value = getErrorMessage(
+              error,
+              t("sources.service.errors.loadItems"),
+            );
+          }
+        }
         return pausedItems;
       },
     );

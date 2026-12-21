@@ -349,6 +349,38 @@ class SourceCRUD:
         await self.session.refresh(source_item, attribute_names=["updated_at"])
         return source_item
 
+    async def request_pause_for_items(
+        self,
+        *,
+        source_uid: str,
+        item_uids: Sequence[str],
+        expected: SourceItemProcessStatus,
+        requested: SourceItemProcessStatus,
+    ) -> int:
+        stmt = (
+            update(SourceItem)
+            .where(
+                SourceItem.source_id
+                == select(Source.id).where(Source.uid == source_uid).scalar_subquery(),
+                SourceItem.uid.in_(item_uids),
+                SourceItem.status == expected,
+            )
+            .values(status=requested)
+            .execution_options(synchronize_session=False)
+        )
+        result = await self.session.execute(stmt)
+        return result.rowcount  # type: ignore[attr-defined]
+
+    async def list_item_statuses(
+        self, *, source_uid: str, item_uids: Sequence[str]
+    ) -> dict[str, SourceItemProcessStatus]:
+        stmt = (
+            select(SourceItem.uid, SourceItem.status)
+            .join(Source, SourceItem.source_id == Source.id)
+            .where(Source.uid == source_uid, SourceItem.uid.in_(item_uids))
+        )
+        return dict((await self.session.execute(stmt)).tuples().all())
+
     async def bulk_update_source_items_status(
         self,
         source: Source,

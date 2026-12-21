@@ -8,6 +8,7 @@ from dataclasses import dataclass, asdict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from loguru import logger
 
+from .lifecycle import SourceItemLifecycle
 from app.rag.indexing import DocumentIndexer, IndexTarget, IndexProgress, IndexStage
 from app.ingestion import ParsedDocument, ParsedSection
 from app.ingestion.parser import FileParserFactory
@@ -91,63 +92,26 @@ class SourceItemIndexingService:
         self.file_storage = file_storage
         self.file_parser_factory = file_parser_factory
         self.indexer = indexer
+        self.lifecycle = SourceItemLifecycle(session_factory=session_factory)
 
     async def request_pause_ingest(
-        self,
-        *,
-        source_crud: SourceCRUD,
-        source: Source,
-        source_items: list[SourceItem],
+        self, *, source_uid: str, source_item_uids: list[str]
     ) -> list[IngestPausedResponse]:
-        """批量请求暂停文档处理。"""
-        processing_uids = [
-            item.uid
-            for item in source_items
-            if item.status == SourceItemProcessStatus.PROCESSING
+        statuses = await self.lifecycle.request_pause(
+            source_uid=source_uid, source_item_uids=source_item_uids
+        )
+        return [
+            IngestPausedResponse(
+                source_uid=source_uid,
+                source_item_uid=uid,
+                process_status=statuses[uid],
+                message="Ingest pause requested, waiting for checkpoint"
+                if statuses[uid] == SourceItemProcessStatus.PAUSE_REQUESTED
+                else "No running ingest to pause",
+            )
+            for uid in source_item_uids
+            if uid in statuses
         ]
-        if processing_uids:
-            await source_crud.bulk_update_source_items_status(
-                source=source,
-                source_item_uids=processing_uids,
-            )
-            logger.bind(
-                event="rag.ingest.pause_requested",
-                source_uid=source.uid,
-                source_item_count=len(processing_uids),
-            ).info("Document ingest pause requested")
-        elif source_items:
-            logger.bind(
-                source_uid=source.uid,
-                source_item_count=len(source_items),
-            ).warning("No running document ingest found to pause")
-
-        # 返回所有请求暂停的 source_items 的状态
-        responses = []
-        for item in source_items:
-            # NOTE: 这里没有实时查询数据库获取最新状态，
-            # 而是基于 source_item 初始状态进行的推断，
-            # 可能存在不一致问题
-            if item.uid in processing_uids:
-                responses.append(
-                    IngestPausedResponse(
-                        source_uid=source.uid,
-                        source_item_uid=item.uid,
-                        process_status=SourceItemProcessStatus.PAUSE_REQUESTED,
-                        message="Ingest pause requested, waiting for checkpoint",
-                    )
-                )
-                continue
-
-            responses.append(
-                IngestPausedResponse(
-                    source_uid=source.uid,
-                    source_item_uid=item.uid,
-                    process_status=item.status,  # 返回当前状态
-                    message="No running ingest to pause",
-                )
-            )
-
-        return responses
 
     async def resume_source_items(
         self,
