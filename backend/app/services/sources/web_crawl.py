@@ -16,7 +16,8 @@ from app.ingestion.crawler import (
     WebPageMetadata,
 )
 from app.db.models import Source, SourceItem
-from app.db.schemas import WebCrawlConfig, SourceItemInternal, DocumentContentInternal
+from app.db.schemas import WebCrawlConfig, SourceItemInternal
+from app.services.indexing.content import encode_document
 from app.crud import SourceCRUD
 from app.rag import VectorDatabase
 from app.api.schemas import RAGSyncCounters, RAGSyncEvent
@@ -408,17 +409,7 @@ class WebCrawlSyncService:
             # 创建 DocumentContent
             await source_crud.upsert_document_content(
                 source_item=source_item,
-                content_data=DocumentContentInternal(
-                    content=parsed_page.parsed_document.text,
-                    metadata_json={
-                        "sections": [
-                            asdict(section)
-                            for section in parsed_page.parsed_document.sections or []
-                        ],
-                        "page_boundaries": parsed_page.parsed_document.page_boundaries
-                        or [],
-                    },
-                ),
+                content_data=encode_document(parsed_page.parsed_document),
             )
 
             counters.upserted += 1
@@ -497,18 +488,7 @@ class WebCrawlSyncService:
         # 更新 DocumentContent
         await source_crud.upsert_document_content(
             source_item=existing_item,
-            content_data=DocumentContentInternal(
-                content=parsed_page.parsed_document.text,
-                # metadata_json 后续通过明确类型定义声明
-                metadata_json={
-                    "sections": [
-                        asdict(section)
-                        for section in parsed_page.parsed_document.sections or []
-                    ],
-                    "page_boundaries": parsed_page.parsed_document.page_boundaries
-                    or [],
-                },
-            ),
+            content_data=encode_document(parsed_page.parsed_document),
         )
 
         counters.upserted += 1

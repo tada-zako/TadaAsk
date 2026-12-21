@@ -1,6 +1,6 @@
 from typing import Sequence
 
-from sqlalchemy import select, func, update
+from sqlalchemy import select, func, update, insert, literal
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -523,6 +523,51 @@ class SourceCRUD:
     # =====================
     # DocumentContent 相关操作
     # =====================
+    async def get_document_content(
+        self, *, source_item_id: int
+    ) -> DocumentContentInternal | None:
+        stmt = select(DocumentContent.content, DocumentContent.metadata_json).where(
+            DocumentContent.source_item_id == source_item_id
+        )
+        row = (await self.session.execute(stmt)).one_or_none()
+        if row is None:
+            return None
+        return DocumentContentInternal(
+            content=row.content, metadata_json=row.metadata_json
+        )
+
+    async def insert_missing_content(
+        self,
+        *,
+        source_item_id: int,
+        source_item_uid: str,
+        item_hash: str,
+        allowed: Sequence[SourceItemProcessStatus],
+        data: DocumentContentInternal,
+    ) -> bool:
+        # 同一条语句校验条目快照和正文缺失条件，避免覆盖并发提交的正文
+        existing = (
+            select(DocumentContent.id)
+            .where(DocumentContent.source_item_id == source_item_id)
+            .exists()
+        )
+        candidate = select(
+            SourceItem.id,
+            literal(data.content),
+            literal(data.metadata_json, type_=DocumentContent.metadata_json.type),
+        ).where(
+            SourceItem.id == source_item_id,
+            SourceItem.uid == source_item_uid,
+            SourceItem.item_hash == item_hash,
+            SourceItem.status.in_(allowed),
+            ~existing,
+        )
+        stmt = insert(DocumentContent).from_select(
+            ["source_item_id", "content", "metadata_json"], candidate
+        )
+        result = await self.session.execute(stmt)
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
     async def upsert_document_content(
         self,
         source_item: SourceItem,
@@ -531,11 +576,17 @@ class SourceCRUD:
         """
         更新或插入数据项的 document_content
         """
-        existing_content = await source_item.awaitable_attrs.document_content
+        stmt = select(DocumentContent).where(
+            DocumentContent.source_item_id == source_item.id
+        )
+        existing_content = (await self.session.scalars(stmt)).one_or_none()
 
         if existing_content:
             for key, value in content_data.model_dump(exclude_unset=True).items():
                 setattr(existing_content, key, value)
         else:
-            new_content = DocumentContent(**content_data.model_dump())
-            source_item.document_content = new_content
+            self.session.add(
+                DocumentContent(
+                    source_item_id=source_item.id, **content_data.model_dump()
+                )
+            )

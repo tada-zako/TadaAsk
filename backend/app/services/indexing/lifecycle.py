@@ -8,6 +8,9 @@ from app.core.constants import SourceItemProcessStatus as Status
 from app.crud import SourceCRUD
 
 
+ACTIVE_STATUSES = (Status.PROCESSING, Status.PAUSE_REQUESTED)
+
+
 class IngestSourceMissing(LookupError):
     """来源在请求校验后被删除"""
 
