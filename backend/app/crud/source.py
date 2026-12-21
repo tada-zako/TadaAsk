@@ -1,7 +1,6 @@
 from typing import Sequence
 
-from sqlalchemy import select, func, update, insert, literal
-from sqlalchemy.orm import selectinload
+from sqlalchemy import func, insert, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Source, SourceItem, DocumentContent, DocumentChunk
@@ -215,32 +214,6 @@ class SourceCRUD:
         await self.session.flush()  # 获取新数据项的完整字段
         return new_items
 
-    async def upsert_source_item_by_item_key(
-        self,
-        source: Source,
-        item_data: SourceItemInternal,
-    ) -> SourceItem:
-        """根据 item_key 更新或插入数据项"""
-        result = await self.session.execute(
-            select(SourceItem).where(
-                SourceItem.item_key == item_data.item_key,
-                SourceItem.source_id == source.id,
-            )
-        )
-        existing_item = result.scalars().first()
-
-        if existing_item:
-            # 更新现有数据项的字段
-            for key, value in item_data.model_dump(exclude_unset=True).items():
-                setattr(existing_item, key, value)
-            return existing_item
-        else:
-            # 创建新数据项
-            new_item = SourceItem(source_id=source.id, **item_data.model_dump())
-            self.session.add(new_item)
-            await self.session.flush()  # 获取新数据项的完整字段
-            return new_item
-
     async def delete_source_item_by_id(self, item_id: int) -> bool:
         """根据数据项 ID 删除数据项，返回是否删除成功"""
         result = await self.session.execute(
@@ -324,13 +297,6 @@ class SourceCRUD:
         )
         return result.scalars().all()
 
-    async def update_source_item_status(
-        self, source_item: SourceItem, new_status: SourceItemProcessStatus
-    ) -> SourceItem:
-        """更新数据项的处理状态"""
-        source_item.status = new_status
-        return source_item
-
     async def rename_source_item(
         self,
         *,
@@ -380,26 +346,6 @@ class SourceCRUD:
             .where(Source.uid == source_uid, SourceItem.uid.in_(item_uids))
         )
         return dict((await self.session.execute(stmt)).tuples().all())
-
-    async def bulk_update_source_items_status(
-        self,
-        source: Source,
-        source_item_uids: list[str],
-    ) -> None:
-        """
-        根据数据源和数据项 UID 列表批量更新数据项的处理状态为 PAUSE_REQUESTED
-        """
-        stmt = (
-            update(SourceItem)
-            .where(
-                SourceItem.source_id == source.id,
-                SourceItem.uid.in_(source_item_uids),
-                SourceItem.status == SourceItemProcessStatus.PROCESSING,
-            )
-            .values(status=SourceItemProcessStatus.PAUSE_REQUESTED)
-            .execution_options(synchronize_session=False)
-        )
-        await self.session.execute(stmt)
 
     async def claim_source_item_for_ingest(
         self,
@@ -509,29 +455,6 @@ class SourceCRUD:
             return tuple(row)
         return None
 
-    async def get_source_and_item_with_content_by_uid(
-        self, *, source_uid: str, source_item_uid: str
-    ) -> tuple[Source, SourceItem] | None:
-        """根据数据源 UID 和数据项 UID 获取数据源和数据项详情，包含 document_content"""
-        result = await self.session.execute(
-            select(Source, SourceItem)
-            .join(SourceItem, SourceItem.source_id == Source.id)
-            .options(
-                selectinload(SourceItem.document_content)
-            )  # 级联加载 document_content
-            .where(
-                Source.uid == source_uid,
-                SourceItem.uid == source_item_uid,
-            )
-        )
-        row = result.first()
-        if row:
-            return tuple(row)
-        return None
-
-    # =====================
-    # DocumentContent 相关操作
-    # =====================
     async def get_document_content(
         self, *, source_item_id: int
     ) -> DocumentContentInternal | None:
