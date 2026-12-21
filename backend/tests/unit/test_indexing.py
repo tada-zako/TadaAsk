@@ -6,13 +6,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import SourceItemProcessStatus, SourceType
 from app.core.exceptions import DocumentPausedException
+from app.services.indexing.lifecycle import CLAIMABLE_STATUSES
 from app.crud import SourceCRUD
 from app.db.models import DocumentChunk, DocumentContent, Source, SourceItem
 from app.ingestion import ParsedDocument, ParsedSection
 from app.rag.indexing import DocumentIndexer, IndexProgress, IndexStage, IndexTarget
 from app.rag.indexing.indexer import generate_vector_id
 from app.rag.storage import SQLiteIndexStore
-from app.services.indexing.source_item_indexing import SourceItemIndexingService
+from app.services.indexing.models import IngestClaim
+from app.services.indexing import (
+    DocumentContentService,
+    SourceItemLifecycle,
+    SourceItemIndexingService,
+)
 from tests.helpers import FakeEmbeddingProvider, FakeTextSplitter, FakeVectorDatabase
 
 
@@ -57,10 +63,14 @@ async def test_claim_source_item_is_exclusive(db_session: AsyncSession) -> None:
     crud = SourceCRUD(db_session)
 
     assert await crud.claim_source_item_for_ingest(
-        source_uid=source.uid, source_item_uid=item.uid
+        allowed_statuses=CLAIMABLE_STATUSES,
+        source_uid=source.uid,
+        source_item_uid=item.uid,
     )
     assert not await crud.claim_source_item_for_ingest(
-        source_uid=source.uid, source_item_uid=item.uid
+        allowed_statuses=CLAIMABLE_STATUSES,
+        source_uid=source.uid,
+        source_item_uid=item.uid,
     )
 
 
@@ -145,13 +155,16 @@ async def test_pause_checkpoint_and_resume_restore_terminal_status(
 ) -> None:
     async with session_factory() as session:
         source, item = await create_source_item(
-            session, status=SourceItemProcessStatus.PAUSE_REQUESTED
+            session, status=SourceItemProcessStatus.PENDING
         )
         await session.commit()
     service = SourceItemIndexingService(
-        session_factory=session_factory,
-        file_storage=file_storage,
-        file_parser_factory=object(),
+        lifecycle=SourceItemLifecycle(session_factory=session_factory),
+        contents=DocumentContentService(
+            session_factory=session_factory,
+            file_storage=file_storage,
+            file_parser_factory=object(),
+        ),
         indexer=DocumentIndexer(
             store=SQLiteIndexStore(session_factory=session_factory),
             vector_db=fake_vector_db,
@@ -161,8 +174,15 @@ async def test_pause_checkpoint_and_resume_restore_terminal_status(
         ),
     )
 
+    claim = await service.lifecycle.claim(
+        source_uid=source.uid, source_item_uid=item.uid
+    )
+    assert isinstance(claim, IngestClaim)
+    await service.request_pause_ingest(
+        source_uid=source.uid, source_item_uids=[item.uid]
+    )
     with pytest.raises(DocumentPausedException, match="paused by user request"):
-        await service._pause_checkpoint(source_item_id=item.id)
+        await service.lifecycle.checkpoint(claim)
 
     async with session_factory() as session:
         paused = await SourceCRUD(session).get_source_item_by_id(item.id)
@@ -193,9 +213,12 @@ async def test_ingest_failure_marks_item_failed(
         source, item = await create_source_item(session)
         await session.commit()
     service = SourceItemIndexingService(
-        session_factory=session_factory,
-        file_storage=file_storage,
-        file_parser_factory=object(),
+        lifecycle=SourceItemLifecycle(session_factory=session_factory),
+        contents=DocumentContentService(
+            session_factory=session_factory,
+            file_storage=file_storage,
+            file_parser_factory=object(),
+        ),
         indexer=DocumentIndexer(
             store=SQLiteIndexStore(session_factory=session_factory),
             vector_db=fake_vector_db,

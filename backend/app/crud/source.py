@@ -406,18 +406,13 @@ class SourceCRUD:
         *,
         source_uid: str,
         source_item_uid: str,
-        allowed_statuses: list[SourceItemProcessStatus] | None = None,
+        allowed_statuses: Sequence[SourceItemProcessStatus],
     ) -> bool:
         """
         声明 source_item 进入 ingest 流程；
         确保并发请求同一个 source_item_uid 时，
         只有一个请求能成功 claim 到该数据项进行处理
         """
-        claim_statuses = allowed_statuses or [
-            SourceItemProcessStatus.PENDING,
-            SourceItemProcessStatus.PAUSED,
-            SourceItemProcessStatus.FAILED,
-        ]
         source_id_stmt = (
             select(Source.id).where(Source.uid == source_uid).scalar_subquery()
         )
@@ -426,51 +421,65 @@ class SourceCRUD:
             .where(
                 SourceItem.uid == source_item_uid,
                 SourceItem.source_id == (source_id_stmt),
-                SourceItem.status.in_(claim_statuses),
+                SourceItem.status.in_(allowed_statuses),
             )
             .values(status=SourceItemProcessStatus.PROCESSING)
         )
         result = await self.session.execute(stmt)
         return result.rowcount == 1  # type: ignore[attr-defined]
 
-    async def _try_transition_item(
+    async def get_ingest_state(
+        self, *, source_item_id: int, source_item_uid: str
+    ) -> tuple[SourceItemProcessStatus, str] | None:
+        stmt = select(SourceItem.status, SourceItem.item_hash).where(
+            SourceItem.id == source_item_id, SourceItem.uid == source_item_uid
+        )
+        row = (await self.session.execute(stmt)).one_or_none()
+        return (row.status, row.item_hash) if row is not None else None
+
+    async def try_transition_item(
         self,
+        *,
         source_item_id: int,
-        allowed: tuple[SourceItemProcessStatus, ...],
+        source_item_uid: str,
+        item_hash: str,
+        allowed: Sequence[SourceItemProcessStatus],
         status: SourceItemProcessStatus,
     ) -> bool:
         stmt = (
             update(SourceItem)
-            .where(SourceItem.id == source_item_id, SourceItem.status.in_(allowed))
+            .where(
+                SourceItem.id == source_item_id,
+                SourceItem.uid == source_item_uid,
+                SourceItem.item_hash == item_hash,
+                SourceItem.status.in_(allowed),
+            )
             .values(status=status)
             .execution_options(synchronize_session=False)
         )
         result = await self.session.execute(stmt)
         return result.rowcount == 1  # type: ignore[attr-defined]
 
-    async def try_complete_source_item(self, *, source_item_id: int) -> bool:
-        return await self._try_transition_item(
-            source_item_id,
-            (SourceItemProcessStatus.PROCESSING,),
-            SourceItemProcessStatus.COMPLETED,
+    async def update_crawled_item_if_idle(
+        self,
+        *,
+        source_item_id: int,
+        item_hash: str,
+        allowed: Sequence[SourceItemProcessStatus],
+        values: dict[str, object],
+    ) -> bool:
+        stmt = (
+            update(SourceItem)
+            .where(
+                SourceItem.id == source_item_id,
+                SourceItem.item_hash == item_hash,
+                SourceItem.status.in_(allowed),
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
         )
-
-    async def try_pause_source_item(self, *, source_item_id: int) -> bool:
-        return await self._try_transition_item(
-            source_item_id,
-            (SourceItemProcessStatus.PAUSE_REQUESTED,),
-            SourceItemProcessStatus.PAUSED,
-        )
-
-    async def try_fail_source_item(self, *, source_item_id: int) -> bool:
-        return await self._try_transition_item(
-            source_item_id,
-            (
-                SourceItemProcessStatus.PROCESSING,
-                SourceItemProcessStatus.PAUSE_REQUESTED,
-            ),
-            SourceItemProcessStatus.FAILED,
-        )
+        result = await self.session.execute(stmt)
+        return result.rowcount == 1  # type: ignore[attr-defined]
 
     async def list_vector_ids_by_source_item_id(
         self, source_item_id: int

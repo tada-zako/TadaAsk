@@ -155,7 +155,11 @@ class TadaAskRuntime:
         )
         from app.utils import embedding_tokenizer_factory
         from app.rag.utils.fts_tokenizer import JiebaFTSTokenizer
-        from app.services.indexing import SourceItemIndexingService
+        from app.services.indexing import (
+            DocumentContentService,
+            SourceItemLifecycle,
+            SourceItemIndexingService,
+        )
         from app.rag.indexing import DocumentIndexer
         from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
         from app.rag.search import HybridSearch
@@ -187,9 +191,12 @@ class TadaAskRuntime:
         embedding = embedding_provider_factory(settings)
         rerank = rerank_provider_factory(settings)
         indexing_service = SourceItemIndexingService(
-            session_factory=async_session,
-            file_storage=file_storage,
-            file_parser_factory=create_default_file_parser_factory(),
+            lifecycle=SourceItemLifecycle(session_factory=async_session),
+            contents=DocumentContentService(
+                session_factory=async_session,
+                file_storage=file_storage,
+                file_parser_factory=create_default_file_parser_factory(),
+            ),
             indexer=DocumentIndexer(
                 store=SQLiteIndexStore(session_factory=async_session),
                 vector_db=vector_db,

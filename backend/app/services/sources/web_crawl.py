@@ -15,9 +15,10 @@ from app.ingestion.crawler import (
     FetchedPage,
     WebPageMetadata,
 )
-from app.db.models import Source, SourceItem
+from app.db.models import Source
 from app.db.schemas import WebCrawlConfig, SourceItemInternal
 from app.services.indexing.content import encode_document
+from app.services.indexing.lifecycle import CRAWL_REFRESH_STATUSES, INDEX_BUSY_STATUSES
 from app.crud import SourceCRUD
 from app.rag import VectorDatabase
 from app.api.schemas import RAGSyncCounters, RAGSyncEvent
@@ -32,13 +33,6 @@ from app.core.constants import (
 
 # ingest runner 并发控制
 WEB_CRAWL_INDEX_MAX_CONCURRENCY = 5
-
-# 处于 index 构建状态集合；crawl_sync 过程不能修改这些状态的 source_items
-_INDEX_BUSY_STATUSES = {
-    SourceItemProcessStatus.PROCESSING,
-    SourceItemProcessStatus.PAUSE_REQUESTED,
-    SourceItemProcessStatus.PAUSED,
-}
 
 
 @dataclass
@@ -386,113 +380,93 @@ class WebCrawlSyncService:
             item_key=result.item_key,
         )
 
-        # 不存在 source_item 情况
-        if not existing_item:
-            parsed_page = cast(
-                ParsedPage, result
-            )  # 类型断言，确保 result 是 ParsedPage
-
-            # 创建新 source_item，并标记为需要 index
-            source_item = await source_crud.upsert_source_item_by_item_key(
-                source=source,
-                item_data=SourceItemInternal(
-                    item_key=parsed_page.item_key,
-                    title=parsed_page.parsed_document.title,
-                    filename=None,
-                    storage_key=None,
-                    origin_url=parsed_page.discovered_url,
-                    item_hash=parsed_page.parsed_markdown_hash,
-                    metadata_json=asdict(parsed_page.fetch_metadata),
-                    status=SourceItemProcessStatus.PENDING,
-                ),
-            )
-            # 创建 DocumentContent
-            await source_crud.upsert_document_content(
-                source_item=source_item,
-                content_data=encode_document(parsed_page.parsed_document),
-            )
-
-            counters.upserted += 1
-            return source_item.uid
-
-        # fetched 页面 304 未修改情况
-        if isinstance(result, FetchedPage) and result.not_modified:
-            # 更新 checked metadata
-            await self._update_checked_metadata(
-                source_crud=source_crud,
-                source=source,
-                source_item=existing_item,
-                extra_metadata=WebPageMetadata(
-                    etag=result.etag,
-                    last_modified=result.last_modified,
-                    last_fetch_status=result.status_code,
-                    content_type=result.content_type,
-                ),
-            )
+        if isinstance(result, FetchedPage):
+            # 304 只更新抓取元数据，不回写此前读到的状态
+            if existing_item is not None and result.not_modified:
+                existing_item.metadata_json = {
+                    **(existing_item.metadata_json or {}),
+                    **asdict(
+                        WebPageMetadata(
+                            etag=result.etag,
+                            last_modified=result.last_modified,
+                            last_fetch_status=result.status_code,
+                            content_type=result.content_type,
+                        )
+                    ),
+                }
             counters.skipped += 1
             return None
 
-        parsed_page = cast(ParsedPage, result)  # 类型断言，确保 result 是 ParsedPage
-
-        # 如果目标 source_item 正在 index 中，跳过修改
-        if existing_item and existing_item.status in _INDEX_BUSY_STATUSES:
-            logger.bind(
-                source_item_uid=existing_item.uid,
-                source_item_status=existing_item.status.value,
-            ).warning("Web page materialization skipped because item is busy")
-            counters.skipped += 1
-            return None
-
-        # 存在 source_item，但页面内容未修改，更新 metadata 并跳过
-        if existing_item.item_hash == parsed_page.parsed_markdown_hash:
-            # 更新 checked metadata
-            await self._update_checked_metadata(
-                source_crud=source_crud,
-                source=source,
-                source_item=existing_item,
-                extra_metadata=WebPageMetadata(
-                    etag=parsed_page.fetch_metadata.etag,
-                    last_modified=parsed_page.fetch_metadata.last_modified,
-                    last_fetch_status=parsed_page.fetch_metadata.last_fetch_status,
-                    content_type=parsed_page.fetch_metadata.content_type,
-                ),
-            )
-
-            # 跳过 COMPLETED 状态的 source_item
-            if existing_item.status == SourceItemProcessStatus.COMPLETED:
-                counters.skipped += 1
-                return None
-
-            # 对于其他状态的 source_item，更新状态为 PENDING
-            await source_crud.update_source_item_status(
-                source_item=existing_item,
-                new_status=SourceItemProcessStatus.PENDING,
-            )
-            counters.upserted += 1
-            return existing_item.uid
-
-        # 处理页面内容发生变化的 source_item
-        await source_crud.upsert_source_item_by_item_key(
-            source=source,
-            item_data=SourceItemInternal(
-                item_key=parsed_page.item_key,
-                title=parsed_page.parsed_document.title,
+        if existing_item is None:
+            item_data = SourceItemInternal(
+                item_key=result.item_key,
+                title=result.parsed_document.title,
                 filename=None,
                 storage_key=None,
-                origin_url=parsed_page.discovered_url,
-                item_hash=parsed_page.parsed_markdown_hash,
-                metadata_json=asdict(parsed_page.fetch_metadata),
+                origin_url=result.discovered_url,
+                item_hash=result.parsed_markdown_hash,
+                metadata_json=asdict(result.fetch_metadata),
                 status=SourceItemProcessStatus.PENDING,
-            ),
-        )
-        # 更新 DocumentContent
-        await source_crud.upsert_document_content(
-            source_item=existing_item,
-            content_data=encode_document(parsed_page.parsed_document),
-        )
+            )
+            # 新增只做插入，避免并发创建后走无条件覆盖路径
+            (item,) = await source_crud.add_source_items(
+                source=source, items_data=[item_data]
+            )
+        else:
+            item = existing_item
+            if item.status in INDEX_BUSY_STATUSES:
+                counters.skipped += 1
+                return None
+            changed = item.item_hash != result.parsed_markdown_hash
+            needs_index = changed or item.status != SourceItemProcessStatus.COMPLETED
+            values: dict[str, object]
+            if changed:
+                allowed = CRAWL_REFRESH_STATUSES
+                values = {
+                    "title": result.parsed_document.title,
+                    "origin_url": result.discovered_url,
+                    "item_hash": result.parsed_markdown_hash,
+                    "metadata_json": asdict(result.fetch_metadata),
+                    "status": SourceItemProcessStatus.PENDING,
+                }
+            else:
+                # 正文未变时仅允许从读取到的状态转换，避免将刚完成的条目重置
+                allowed = (item.status,)
+                metadata = result.fetch_metadata
+                values = {
+                    "metadata_json": {
+                        **(item.metadata_json or {}),
+                        **asdict(
+                            WebPageMetadata(
+                                etag=metadata.etag,
+                                last_modified=metadata.last_modified,
+                                last_fetch_status=metadata.last_fetch_status,
+                                content_type=metadata.content_type,
+                            )
+                        ),
+                    }
+                }
+                if needs_index:
+                    values["status"] = SourceItemProcessStatus.PENDING
 
+            updated = await source_crud.update_crawled_item_if_idle(
+                source_item_id=item.id,
+                item_hash=item.item_hash,
+                allowed=allowed,
+                values=values,
+            )
+            if not updated or not needs_index:
+                counters.skipped += 1
+                return None
+            if not changed:
+                counters.upserted += 1
+                return item.uid
+
+        await source_crud.upsert_document_content(
+            source_item=item, content_data=encode_document(result.parsed_document)
+        )
         counters.upserted += 1
-        return existing_item.uid
+        return item.uid
 
     async def _cleanup_stale_source_items(
         self,
@@ -529,7 +503,7 @@ class WebCrawlSyncService:
         ).info("Pruning stale web pages")
 
         for stale_item in stale_items:
-            if stale_item.status in _INDEX_BUSY_STATUSES:
+            if stale_item.status in INDEX_BUSY_STATUSES:
                 # 忙状态，跳过
                 counters.skipped += 1
                 logger.bind(
@@ -703,30 +677,3 @@ class WebCrawlSyncService:
             item_key: WebPageMetadata.from_dict(metadata)
             for item_key, metadata in metadata_by_item_key.items()
         }
-
-    async def _update_checked_metadata(
-        self,
-        *,
-        source_crud: SourceCRUD,
-        source: Source,
-        source_item: SourceItem,
-        extra_metadata: WebPageMetadata,
-    ) -> SourceItem:
-        """更新 source_item 的现有字段"""
-        metadata = {
-            **(source_item.metadata_json or {}),
-            **asdict(extra_metadata),
-        }
-
-        return await source_crud.upsert_source_item_by_item_key(
-            source=source,
-            item_data=SourceItemInternal(
-                item_key=source_item.item_key,
-                title=source_item.title,
-                filename=source_item.filename,
-                storage_key=source_item.storage_key,
-                origin_url=source_item.origin_url,
-                item_hash=source_item.item_hash,
-                metadata_json=metadata,
-            ),
-        )

@@ -191,7 +191,7 @@ class SourceItemIndexingService:
 
 #### 数据访问和事务
 
-Lifecycle 与内容服务的每个写操作使用 `async with session_factory.begin() as session`，只读操作使用 `async with session_factory() as session`。在上下文内创建 `SourceCRUD(session)`。业务组件的方法负责结束事务，再返回结果或发事件。特殊情况是 Web Crawl 的内容写入，它复用当前页面事务。不要在 worker 外层保持长会话，也不把已回滚的会话带进失败处理。
+Lifecycle 与内容服务的每个写操作使用 `async with session_factory() as session, session.begin():`，只读操作使用 `async with session_factory() as session`。实施时注入提交异常发现，当前 SQLAlchemy 的 `async_sessionmaker.begin()` 在事务退出抛错时会跳过后续的会话退出。分开两个上下文，确保提交异常时外层仍关闭会话。验收时跟踪异常回执前的会话关闭次数。在上下文内创建 `SourceCRUD(session)`。业务组件的方法负责结束事务，再返回结果或发事件。特殊情况是 Web Crawl 的内容写入，它复用当前页面事务。不要在 worker 外层保持长会话，也不把已回滚的会话带进失败处理。
 
 | `SourceCRUD` 目标操作 | 实现和返回约定 |
 | --- | --- |

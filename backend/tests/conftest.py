@@ -30,7 +30,11 @@ from app.services.chat import (
     ContextBuilder,
     GenerationRegistry,
 )
-from app.services.indexing import SourceItemIndexingService
+from app.services.indexing import (
+    DocumentContentService,
+    SourceItemLifecycle,
+    SourceItemIndexingService,
+)
 from app.services.jobs import RAGJobManager
 from app.rag.indexing import DocumentIndexer
 from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
@@ -216,9 +220,12 @@ def runtime_overrides(
             compaction_service=compaction_service,
         ),
         "source_item_indexing_service": SourceItemIndexingService(
-            session_factory=session_factory,
-            file_storage=file_storage,
-            file_parser_factory=file_parser_factory,
+            lifecycle=SourceItemLifecycle(session_factory=session_factory),
+            contents=DocumentContentService(
+                session_factory=session_factory,
+                file_storage=file_storage,
+                file_parser_factory=file_parser_factory,
+            ),
             indexer=DocumentIndexer(
                 store=SQLiteIndexStore(session_factory=session_factory),
                 vector_db=fake_vector_db,

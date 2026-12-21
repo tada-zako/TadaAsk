@@ -54,7 +54,11 @@ from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
 from app.rag.search import HybridSearch
 from app.services.search import RAGRetrievalService
 from app.services.model_profiles import ModelProfileService
-from app.services.indexing import SourceItemIndexingService
+from app.services.indexing import (
+    DocumentContentService,
+    SourceItemLifecycle,
+    SourceItemIndexingService,
+)
 from app.services.jobs import RAGJobManager
 from app.services.sources import WebCrawlSyncService
 from app.api import admin, visitor
@@ -320,9 +324,12 @@ async def _initialize_services(
 
     # ======= RAG 后台任务相关服务挂载 =======
     indexing_service = SourceItemIndexingService(
-        session_factory=session_factory,
-        file_storage=file_storage,
-        file_parser_factory=file_parser_factory,
+        lifecycle=SourceItemLifecycle(session_factory=session_factory),
+        contents=DocumentContentService(
+            session_factory=session_factory,
+            file_storage=file_storage,
+            file_parser_factory=file_parser_factory,
+        ),
         indexer=DocumentIndexer(
             store=SQLiteIndexStore(session_factory=session_factory),
             vector_db=vector_db,

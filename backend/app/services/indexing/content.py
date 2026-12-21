@@ -77,7 +77,7 @@ class DocumentContentService:
             parser.parse, file_input=file_bytes, filename=filename
         )
         data = encode_document(document)
-        async with self.session_factory.begin() as session:
+        async with self.session_factory() as session, session.begin():
             inserted = await SourceCRUD(session).insert_missing_content(
                 source_item_id=claim.target.source_item_id,
                 source_item_uid=claim.source_item_uid,
