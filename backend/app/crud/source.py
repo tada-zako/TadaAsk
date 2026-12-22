@@ -1,7 +1,6 @@
 from typing import Sequence
 
-from sqlalchemy import select, func, delete, insert, update
-from sqlalchemy.orm import selectinload
+from sqlalchemy import func, insert, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Source, SourceItem, DocumentContent, DocumentChunk
@@ -10,7 +9,6 @@ from app.db.schemas import (
     SourceUpdate,
     SourceWithItemsCount,
     SourceItemInternal,
-    DocumentChunkInternal,
     DocumentContentInternal,
 )
 from app.core.constants import SourceItemProcessStatus, SourceProcessStatus
@@ -216,32 +214,6 @@ class SourceCRUD:
         await self.session.flush()  # 获取新数据项的完整字段
         return new_items
 
-    async def upsert_source_item_by_item_key(
-        self,
-        source: Source,
-        item_data: SourceItemInternal,
-    ) -> SourceItem:
-        """根据 item_key 更新或插入数据项"""
-        result = await self.session.execute(
-            select(SourceItem).where(
-                SourceItem.item_key == item_data.item_key,
-                SourceItem.source_id == source.id,
-            )
-        )
-        existing_item = result.scalars().first()
-
-        if existing_item:
-            # 更新现有数据项的字段
-            for key, value in item_data.model_dump(exclude_unset=True).items():
-                setattr(existing_item, key, value)
-            return existing_item
-        else:
-            # 创建新数据项
-            new_item = SourceItem(source_id=source.id, **item_data.model_dump())
-            self.session.add(new_item)
-            await self.session.flush()  # 获取新数据项的完整字段
-            return new_item
-
     async def delete_source_item_by_id(self, item_id: int) -> bool:
         """根据数据项 ID 删除数据项，返回是否删除成功"""
         result = await self.session.execute(
@@ -325,13 +297,6 @@ class SourceCRUD:
         )
         return result.scalars().all()
 
-    async def update_source_item_status(
-        self, source_item: SourceItem, new_status: SourceItemProcessStatus
-    ) -> SourceItem:
-        """更新数据项的处理状态"""
-        source_item.status = new_status
-        return source_item
-
     async def rename_source_item(
         self,
         *,
@@ -350,43 +315,50 @@ class SourceCRUD:
         await self.session.refresh(source_item, attribute_names=["updated_at"])
         return source_item
 
-    async def bulk_update_source_items_status(
+    async def request_pause_for_items(
         self,
-        source: Source,
-        source_item_uids: list[str],
-    ) -> None:
-        """
-        根据数据源和数据项 UID 列表批量更新数据项的处理状态为 PAUSE_REQUESTED
-        """
+        *,
+        source_uid: str,
+        item_uids: Sequence[str],
+        expected: SourceItemProcessStatus,
+        requested: SourceItemProcessStatus,
+    ) -> int:
         stmt = (
             update(SourceItem)
             .where(
-                SourceItem.source_id == source.id,
-                SourceItem.uid.in_(source_item_uids),
-                SourceItem.status == SourceItemProcessStatus.PROCESSING,
+                SourceItem.source_id
+                == select(Source.id).where(Source.uid == source_uid).scalar_subquery(),
+                SourceItem.uid.in_(item_uids),
+                SourceItem.status == expected,
             )
-            .values(status=SourceItemProcessStatus.PAUSE_REQUESTED)
+            .values(status=requested)
             .execution_options(synchronize_session=False)
         )
-        await self.session.execute(stmt)
+        result = await self.session.execute(stmt)
+        return result.rowcount  # type: ignore[attr-defined]
+
+    async def list_item_statuses(
+        self, *, source_uid: str, item_uids: Sequence[str]
+    ) -> dict[str, SourceItemProcessStatus]:
+        stmt = (
+            select(SourceItem.uid, SourceItem.status)
+            .join(Source, SourceItem.source_id == Source.id)
+            .where(Source.uid == source_uid, SourceItem.uid.in_(item_uids))
+        )
+        return dict((await self.session.execute(stmt)).tuples().all())
 
     async def claim_source_item_for_ingest(
         self,
         *,
         source_uid: str,
         source_item_uid: str,
-        allowed_statuses: list[SourceItemProcessStatus] | None = None,
+        allowed_statuses: Sequence[SourceItemProcessStatus],
     ) -> bool:
         """
         声明 source_item 进入 ingest 流程；
         确保并发请求同一个 source_item_uid 时，
         只有一个请求能成功 claim 到该数据项进行处理
         """
-        claim_statuses = allowed_statuses or [
-            SourceItemProcessStatus.PENDING,
-            SourceItemProcessStatus.PAUSED,
-            SourceItemProcessStatus.FAILED,
-        ]
         source_id_stmt = (
             select(Source.id).where(Source.uid == source_uid).scalar_subquery()
         )
@@ -395,9 +367,62 @@ class SourceCRUD:
             .where(
                 SourceItem.uid == source_item_uid,
                 SourceItem.source_id == (source_id_stmt),
-                SourceItem.status.in_(claim_statuses),
+                SourceItem.status.in_(allowed_statuses),
             )
             .values(status=SourceItemProcessStatus.PROCESSING)
+        )
+        result = await self.session.execute(stmt)
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
+    async def get_ingest_state(
+        self, *, source_item_id: int, source_item_uid: str
+    ) -> tuple[SourceItemProcessStatus, str] | None:
+        stmt = select(SourceItem.status, SourceItem.item_hash).where(
+            SourceItem.id == source_item_id, SourceItem.uid == source_item_uid
+        )
+        row = (await self.session.execute(stmt)).one_or_none()
+        return (row.status, row.item_hash) if row is not None else None
+
+    async def try_transition_item(
+        self,
+        *,
+        source_item_id: int,
+        source_item_uid: str,
+        item_hash: str,
+        allowed: Sequence[SourceItemProcessStatus],
+        status: SourceItemProcessStatus,
+    ) -> bool:
+        stmt = (
+            update(SourceItem)
+            .where(
+                SourceItem.id == source_item_id,
+                SourceItem.uid == source_item_uid,
+                SourceItem.item_hash == item_hash,
+                SourceItem.status.in_(allowed),
+            )
+            .values(status=status)
+            .execution_options(synchronize_session=False)
+        )
+        result = await self.session.execute(stmt)
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
+    async def update_crawled_item_if_idle(
+        self,
+        *,
+        source_item_id: int,
+        item_hash: str,
+        allowed: Sequence[SourceItemProcessStatus],
+        values: dict[str, object],
+    ) -> bool:
+        stmt = (
+            update(SourceItem)
+            .where(
+                SourceItem.id == source_item_id,
+                SourceItem.item_hash == item_hash,
+                SourceItem.status.in_(allowed),
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
         )
         result = await self.session.execute(stmt)
         return result.rowcount == 1  # type: ignore[attr-defined]
@@ -430,29 +455,51 @@ class SourceCRUD:
             return tuple(row)
         return None
 
-    async def get_source_and_item_with_content_by_uid(
-        self, *, source_uid: str, source_item_uid: str
-    ) -> tuple[Source, SourceItem] | None:
-        """根据数据源 UID 和数据项 UID 获取数据源和数据项详情，包含 document_content"""
-        result = await self.session.execute(
-            select(Source, SourceItem)
-            .join(SourceItem, SourceItem.source_id == Source.id)
-            .options(
-                selectinload(SourceItem.document_content)
-            )  # 级联加载 document_content
-            .where(
-                Source.uid == source_uid,
-                SourceItem.uid == source_item_uid,
-            )
+    async def get_document_content(
+        self, *, source_item_id: int
+    ) -> DocumentContentInternal | None:
+        stmt = select(DocumentContent.content, DocumentContent.metadata_json).where(
+            DocumentContent.source_item_id == source_item_id
         )
-        row = result.first()
-        if row:
-            return tuple(row)
-        return None
+        row = (await self.session.execute(stmt)).one_or_none()
+        if row is None:
+            return None
+        return DocumentContentInternal(
+            content=row.content, metadata_json=row.metadata_json
+        )
 
-    # =====================
-    # DocumentContent 相关操作
-    # =====================
+    async def insert_missing_content(
+        self,
+        *,
+        source_item_id: int,
+        source_item_uid: str,
+        item_hash: str,
+        allowed: Sequence[SourceItemProcessStatus],
+        data: DocumentContentInternal,
+    ) -> bool:
+        # 同一条语句校验条目快照和正文缺失条件，避免覆盖并发提交的正文
+        existing = (
+            select(DocumentContent.id)
+            .where(DocumentContent.source_item_id == source_item_id)
+            .exists()
+        )
+        candidate = select(
+            SourceItem.id,
+            literal(data.content),
+            literal(data.metadata_json, type_=DocumentContent.metadata_json.type),
+        ).where(
+            SourceItem.id == source_item_id,
+            SourceItem.uid == source_item_uid,
+            SourceItem.item_hash == item_hash,
+            SourceItem.status.in_(allowed),
+            ~existing,
+        )
+        stmt = insert(DocumentContent).from_select(
+            ["source_item_id", "content", "metadata_json"], candidate
+        )
+        result = await self.session.execute(stmt)
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
     async def upsert_document_content(
         self,
         source_item: SourceItem,
@@ -461,38 +508,17 @@ class SourceCRUD:
         """
         更新或插入数据项的 document_content
         """
-        existing_content = await source_item.awaitable_attrs.document_content
+        stmt = select(DocumentContent).where(
+            DocumentContent.source_item_id == source_item.id
+        )
+        existing_content = (await self.session.scalars(stmt)).one_or_none()
 
         if existing_content:
             for key, value in content_data.model_dump(exclude_unset=True).items():
                 setattr(existing_content, key, value)
         else:
-            new_content = DocumentContent(**content_data.model_dump())
-            source_item.document_content = new_content
-
-    # =====================
-    # DocumentChunk 相关操作
-    # =====================
-    async def bulk_insert_document_chunks(
-        self, chunks_data: list[DocumentChunkInternal]
-    ):
-        """批量插入 DocumentChunk 记录"""
-        if not chunks_data:
-            return
-
-        chunk_dicts = [chunk_data.model_dump() for chunk_data in chunks_data]
-        await self.session.execute(
-            insert(DocumentChunk),
-            chunk_dicts,
-        )
-
-    async def delete_document_chunks_by_source_item_id(
-        self, source_item_id: int
-    ) -> int:
-        """根据数据项 ID 删除关联的 DocumentChunk 记录，返回删除的记录数量"""
-        stmt = delete(DocumentChunk).where(
-            DocumentChunk.source_item_id == source_item_id
-        )
-        result = await self.session.execute(stmt)
-        # NOTE: 这里的 rowcount 未验证；尚不确定 result 确实存在 rowcount 属性
-        return result.rowcount  # type: ignore
+            self.session.add(
+                DocumentContent(
+                    source_item_id=source_item.id, **content_data.model_dump()
+                )
+            )

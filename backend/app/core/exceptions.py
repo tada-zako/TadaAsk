@@ -1,3 +1,18 @@
+from app.core.constants import SourceItemProcessStatus
+
+
+class IngestClaimConflictError(Exception):
+    """条目状态或内容已变化，当前领取快照无法继续用于索引或发布"""
+
+    def __init__(self, status: SourceItemProcessStatus) -> None:
+        self.status = status
+        super().__init__(status.value)
+
+
+class IngestSourceMissing(LookupError):
+    """来源在请求校验后被删除"""
+
+
 class DocumentPausedException(Exception):
     """文档处理被用户请求暂停时抛出的异常，用于触发暂停事件"""
 

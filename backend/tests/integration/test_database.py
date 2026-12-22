@@ -3,6 +3,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import ChatMessageRole, ChatSessionType, SourceType
+from app.services.indexing.lifecycle import CLAIMABLE_STATUSES
 from app.crud import ChatMessageCRUD, SourceCRUD
 from app.db import Database
 from app.core.config import DatabaseConfig
@@ -85,12 +86,14 @@ async def test_sqlite_constraints_cascades_claims_and_chat_message_order(
     async with session_factory() as session:
         crud = SourceCRUD(session)
         assert await crud.claim_source_item_for_ingest(
+            allowed_statuses=CLAIMABLE_STATUSES,
             source_uid=source.uid,
             source_item_uid=item.uid,
         )
         await session.commit()
     async with session_factory() as session:
         assert not await SourceCRUD(session).claim_source_item_for_ingest(
+            allowed_statuses=CLAIMABLE_STATUSES,
             source_uid=source.uid,
             source_item_uid=item.uid,
         )

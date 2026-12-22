@@ -48,6 +48,7 @@ from app.core.constants import (
     RAGJobType,
 )
 from app.core.exceptions import (
+    IngestSourceMissing,
     SourceCreateStorageError,
     SourceCreateValidationError,
     SourceCreateConflictError,
@@ -669,22 +670,35 @@ async def get_rag_job(
 
 @router.post("/{source_uid}/document/pause", response_model=list[IngestPausedResponse])
 async def pause_ingest(
-    source_crud: SourceCRUDeps,
     source: ValidSourceDeps,
-    source_items: Annotated[
-        list[SourceItem],
-        Depends(valid_source_items),
+    source_item_uids: Annotated[
+        list[str],
+        Body(
+            ...,
+            alias="itemUids",
+            embed=True,
+            description="数据项 UID 列表",
+        ),
     ],
     source_item_indexing_service: SourceItemIndexingServiceDeps,
 ) -> list[IngestPausedResponse]:
     """
     暂停文档解析
     """
-    return await source_item_indexing_service.request_pause_ingest(
-        source_crud=source_crud,
-        source=source,
-        source_items=source_items,
-    )
+    if len(source_item_uids) > MAX_INGEST_SOURCE_ITEMS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Number of source items to ingest exceeds the maximum allowed count of {MAX_INGEST_SOURCE_ITEMS}",
+        )
+
+    source_item_uids = list(dict.fromkeys(source_item_uids))
+    try:
+        return await source_item_indexing_service.request_pause_ingest(
+            source_uid=source.uid,
+            source_item_uids=source_item_uids,
+        )
+    except IngestSourceMissing as exc:
+        raise HTTPException(status_code=404, detail="Source not found") from exc
 
 
 @router.post(

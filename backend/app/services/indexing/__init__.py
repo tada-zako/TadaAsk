@@ -1,8 +1,5 @@
-from .chunk_index_writer import DocumentChunkIndexWriter
+from .content import DocumentContentService
+from .lifecycle import SourceItemLifecycle
 from .source_item_indexing import SourceItemIndexingService
 
-
-__all__ = [
-    "DocumentChunkIndexWriter",
-    "SourceItemIndexingService",
-]
+__all__ = ["DocumentContentService", "SourceItemLifecycle", "SourceItemIndexingService"]
