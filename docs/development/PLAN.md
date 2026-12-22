@@ -1,12 +1,12 @@
 # TadaAsk 后端架构升级计划
 
-当前阶段是 [P3.5 文档处理与业务事务](#p35-文档处理与业务事务)。先读 [PROGRESS.md 的交接步骤](PROGRESS.md#下一会话从这里开始)，再按本页的[实施顺序](#6-实施顺序)执行。P4 与 P5 的接口另行设计。
+从 [PROGRESS.md 的交接步骤](PROGRESS.md#下一会话从这里开始)开始。先完成 [P3.5 评审收尾](#p35-评审收尾)，再独立处理 [P3.6 缺陷修复](#p36-缺陷修复)。[验证与交付](#验证与交付)按改动选择。
 
 ## 目标与范围
 
 让 Web 应用、Benchmark 和未来的 Agent 工具复用同一套索引与检索能力。最终应能在独立 Python 进程中打开指定工作区，索引已解析的文档，在指定范围内检索并释放资源，全程无需启动 FastAPI 或构造聊天会话。
 
-保留模块化单体。优先完成 P1–P5，再安排 Analytics、交互优化等产品工作。本轮不实现 Agent、MCP、动态插件系统，不拆分微服务或独立发布 Python 包。
+保留模块化单体。优先完成 P1–P5，再安排 Analytics、交互优化等产品工作。本次架构升级不实现 Agent、MCP、动态插件系统，不拆分微服务或独立发布 Python 包。
 
 ## 职责边界
 
@@ -18,6 +18,8 @@
 | Benchmark           | 管理数据集、实验参数、文档 ID 映射、调用预算、断点续跑和评分，复用实际索引与检索实现。     |
 
 上层调用 RAG。RAG 可以使用显式注入的基础设施，核心执行路径不反向依赖 API、聊天、任务管理或 Benchmark。保留现有 SQLite、Chroma、ORM 和数据表，允许持久化实现继续使用它们。
+
+[Web 入口](../../backend/app/main.py) 和 [Benchmark 适配器](../../backend/benchmarks/rag/runner/tadaask.py) 仍分别组装检索器与索引器，评测建库仍经过上传和索引 Service。P4 在 `app/rag/` 组装核心能力，P5 再迁入两个调用方，避免将 Web 任务生命周期变成独立运行的前置条件。
 
 ## 关键决策及理由
 
@@ -37,6 +39,12 @@
 
 若要调整上述边界，记录触发变更的源码或验证结果、影响的调用方及新的验收方式。后续阶段仍需决定的问题见[后续阶段待确认](#后续阶段待确认)。
 
+### 跨阶段保持的接口与语义
+
+- **检索**由上层传入授权后的 [SearchSourceRef 和 HybridSearchOptions](../../backend/app/rag/search/models.py)。[HybridSearch.search](../../backend/app/rag/search/hybrid.py) 返回有序命中和实际执行模式，调试数据按次隔离。保留 Chat 引用快照和评测映射所需字段，保持 RRF 排名、权重及缺失映射占位规则。
+- **索引**由 [DocumentIndexer.index](../../backend/app/rag/indexing/indexer.py) 接收 `IndexTarget`、`ParsedDocument` 与可选检查点，产出 `IndexProgress`。重建先用旧映射删除向量再清 SQL 片段，空文档也需清旧。写新批次时先提交 SQL 映射再写向量，为部分失败保留重试依据。取消时等待已经启动的向量操作退出。
+- **评测**以本轮所有文档成功为建库条件。`SYNC_COMPLETE` 仅表示流程已结束，[TadaAskRuntime._materialize_index](../../backend/benchmarks/rag/runner/tadaask.py) 还要核对完成数且失败、暂停、跳过均为零，才写 `index.json`。保留清单格式、复用条件、模型预算、断点续跑与计分口径。
+
 ## 实施阶段
 
 | 阶段                | 主要任务                                                                                                         | 验收方向                                                                                 |
@@ -45,322 +53,143 @@
 | P2 抽离混合检索     | 将混合检索、查询扩展、融合排序、重排及相关数据结构归入 RAG。上层负责授权范围和多轮问题改写。                     | 给定同一问题、来源范围、配置和可控模型输出，独立检索与原链路的命中、顺序及降级行为一致。 |
 | P3 抽离索引构建     | 将分块、分词、嵌入、索引写入与重建归入 RAG。底层报告阶段、数量和安全中断点，Service 管理业务状态、百分比和事件。 | 能从已解析文档独立建索引。Web 的暂停、恢复、失败重试与进度语义保持一致。                 |
 | P3.5 文档处理与业务事务 | 统一内容读写规则，集中领取、暂停和终态转换，使用业务短事务。 | 释放会话后执行耗时操作。批量暂停按条目尽力处理（Best Effort），Store 能校正缺项和请求失败，保留 P3 失败恢复。 |
+| P3.6 独立修复 | 解决删除与领取竞争、不同任务误复用、慢 SSE 订阅者挂起。 | 删除有排他权且可重试，冲突请求不再返回假成功，订阅能退出并校正状态。 |
 | P4 建立 RAGRuntime  | 在 `app/rag/` 提供统一入口，集中组装 P2、P3 的组件，明确与 `AppResources` 的资源所有权。                         | 独立脚本能完成索引与检索，复用外部资源时不会重复创建或提前关闭。                         |
 | P5 迁移调用方与回归 | Web 和 Benchmark 接入同一入口，移除重复装配及临时适配。                                                          | Web 契约、引用与任务流程正常。Benchmark 在可比条件下无未解释的行为变化。                 |
 
 ## 迁移约束与主要风险
 
-- **权限范围**。保留管理员与访客的来源筛选差异。全文检索和向量检索都只能访问获准且已完成索引的条目，空范围不能退化为全库搜索。
-- **写入一致性**。SQLite 与 Chroma 分步写入。中断或失败时不得将部分索引标为完成，重试需清理旧记录。保留复用解析内容、重新建索引的恢复语义，不承诺按 Chunk 续建。
-- **资源隔离**。不依赖修改进程环境变量或特定导入顺序。并发任务不共享同一个数据库会话，后台任务结束后再释放其依赖。
-- **回归可比性**。保留检索算法、默认参数、数据库结构和外部 API 结构。P3.5 的暂停端点允许部分返回，具体语义见[批量暂停](#批量暂停)。对照实验固定语料、模型和参数，使用独立结果目录。涉及切分或索引变更时重建隔离索引，避免旧检查点掩盖变化。
+- **权限范围**沿用管理员与访客的来源筛选差异。全文检索和向量检索都只能访问获准且已完成索引的条目，空范围不能退化为全库搜索。
+- **写入一致性**依赖 SQLite 与 Chroma 的写入顺序。中断或失败时不得将部分索引标为完成，重试需清理旧记录。保留复用解析内容、重新建索引的恢复语义，不承诺按 Chunk 续建。
+- **资源隔离**通过显式参数实现，避免依赖修改进程环境变量或特定导入顺序。并发任务不共享同一个数据库会话，后台任务结束后再释放其依赖。
+- 为保证**回归可比性**，保留检索算法、默认参数和评测语义。P3.5 收尾保持数据库及 OpenAPI 结构。P3.6 的状态、错误响应及客户端影响按修复项独立审查。对照实验固定语料、模型和参数，隔离工作区和结果目录。
 
 各阶段保持应用可运行，优先验证受影响的现有测试。执行约定见 [AGENTS.md](../../AGENTS.md)。涉及外部模型或付费服务须单独授权。
 
-## P3.5 文档处理与业务事务
+## P3.5 评审收尾
 
-设计基线为 `codex/refactor-rag-indexing@4725dd04`。下文路径均相对 `backend/`。新会话按[实施顺序](#6-实施顺序)开工，按[验收与验证](#7-验收与验证)收尾。此处 P3.5 是 P3 与 P4 之间的独立阶段。
+主体已实现，下一步只处理下方两项评审反馈。旧版详细设计见 `git show 1dd30669:docs/development/PLAN.md`。
 
-### 1. 目标与分工
+### 保留的行为与原因
 
-保留一次索引任务。Local File 在首次需要时解析，Web Crawl 在抓取时解析。两条路径共用文档内容格式。索引 worker 只持有普通数据和业务组件，文件 I/O、解析、进度通知及索引期间没有业务事务。暂停、完成、失败均以数据库实际提交结果为准。
+- [DocumentContentService](../../backend/app/services/indexing/content.py) 将 `DocumentContent` 定义为可复用的解析结果。上传仅存原件，本地首次索引按需解析，网页采集时已有正文直接持久化。这样保留一个索引 Job，避免上传阻塞和第二套任务状态。缺失与空正文含义不同，重建索引保留已提交的正文。本地按原哈希、状态和正文缺失条件插入，未命中时检查并回读。网页条目与正文共用页面事务。
+- [SourceItemLifecycle](../../backend/app/services/indexing/lifecycle.py) 以条件更新领取，返回不可变 `IngestClaim`。普通索引可领取 PENDING、FAILED、PAUSED，恢复仅领取 PAUSED。条目身份、原哈希和允许状态保护写回，避免旧 ORM 快照覆盖新状态。文件、模型和向量操作在业务事务外执行。
+- [索引编排器](../../backend/app/services/indexing/source_item_indexing.py) 管理百分比、业务事件和暂停。只有完成更新提交才发布成功，冲突跳过，晚到暂停优先确认。未取得领取权或写入失败状态未成功时，`ITEM_FAILED` 携带 `error_id`，状态留空。取消继续向上传播，不伪造条目终态。
+- [批量暂停](../../backend/app/api/admin/endpoints/source.py) 按原始数量检查上限 10 后保序去重。同事务更新并回读，省略缺失或跨来源的 UID，来源有效且全缺返回 `200 []`，来源不存在返回 404。[Store](../../frontend/src/console/stores/source.ts) 只在缺项时补查一次，不能因分页遗漏删掉无关条目或覆盖较新的 SSE 状态。
 
-```text
-Web 索引 / 恢复 / Benchmark
-  └─ SourceItemIndexingService                   调度、进度和结果
-       ├─ SourceItemLifecycle ── SourceCRUD       领取、检查点、暂停与终态
-       ├─ DocumentContentService ── SourceCRUD    读取内容、按需解析并保存
-       └─ DocumentIndexer.index                  P3 独立建索引
-Web Crawl ── 已有页面事务 + 共享内容编码 ── SourceCRUD
-Web 暂停 ── SourceItemIndexingService ── SourceItemLifecycle.request_pause
-```
+### 1 提交异常时关闭会话（Bug 2）
 
-| 文件 | 修改边界 |
+`634d703a` 已修正索引业务层。当前版本下，工厂组合上下文在事务退出抛错时可能跳过会话退出。分开两层上下文，让提交失败后仍执行外层清理。保持事务范围、异常传播和提交顺序。
+
+| 文件与入口 | 改动 |
 | --- | --- |
-| `app/services/indexing/models.py` | 新建领取快照和状态冲突异常。复用已有 `IndexTarget`、`ParsedDocument` 和 `DocumentPausedException`。 |
-| `app/services/indexing/lifecycle.py` | 新建 `SourceItemLifecycle`。集中定义允许的状态转换，持有会话工厂，负责每次操作的提交与回滚。 |
-| `app/services/indexing/content.py` | 新建 `DocumentContentService` 和共享编解码函数。仅此组件依赖本地文件存储与解析工厂。 |
-| [source_item_indexing.py](../../backend/app/services/indexing/source_item_indexing.py) | 留下并发、队列、单文档顺序、异常到业务事件的转换、统计。在此构造 API 事件，其他两个服务不依赖 HTTP/SSE。 |
-| [crud/source.py](../../backend/app/crud/source.py) | 仅接受会话和普通查询参数，执行带条件的 SQL，返回行、标量或命中结果。不判断业务动作，不提交事务，不反向导入 Service。 |
-| [sources/web_crawl.py](../../backend/app/services/sources/web_crawl.py) | 保留抓取、页面解析、变更判定、计数和页面短事务。复用编码及忙碌状态规则。 |
-| [admin/endpoints/source.py](../../backend/app/api/admin/endpoints/source.py) | 暂停入口校验来源、请求格式、批量上限并保序去重，允许条目缺失。索引、恢复的严格校验及 Job 互斥组保持不变。 |
-| [前端 Store](../../frontend/src/console/stores/source.ts) | 仅调整 `pauseItems` 的状态回填与异常处理，不新增批量按钮、页面或 API 类型。 |
+| [api/deps.py](../../backend/app/api/deps.py) 的 `get_db` | 改为 `async with factory() as session, session.begin():`，保留 `yield session` 和依赖作用域。 |
+| [rag/storage/sqlite_index.py](../../backend/app/rag/storage/sqlite_index.py) 的 `SQLiteIndexStore.delete_chunks`、`insert_chunks` | 两处均用 `async with self.session_factory() as session, session.begin():`。只读查询、空批次短路及每批独立提交不变。 |
 
-**沿用 P3**。[DocumentIndexer](../../backend/app/rag/indexing/indexer.py) 输入 `IndexTarget + ParsedDocument + checkpoint`，产出 `IndexProgress`。清旧先删向量再删 SQL，写新先提交 SQL 再添加向量。失败时保留向量 ID 映射，重试清旧后从头建索引。保留每批 50 段、FTS 触发器、向量写入取消收尾、[P2 完成状态过滤](../../backend/app/rag/storage/sqlite_search.py)和 [Benchmark 清单检查](../../backend/benchmarks/rag/runner/tadaask.py)。旧版 P3 设计可从仓库根目录用 `git show 4725dd04:docs/development/PLAN.md` 查阅。
+用隔离 SQLite 开启外键，借助延迟约束让写入成功而提交失败，跟踪 `AsyncSession.close`。三条路径分别验证正常提交、事务体抛错和提交失败，均关闭一次，失败写入不可见，异常传给上层。单独观察连接归还。索引 SQL 提交失败时不得继续写该批向量。
 
-### 2. 领取快照与组件接口
+### 2 共享编解码与业务异常（Bug 3）
 
-以下为目标签名，省略导入和方法体。`Status` 在示例中指 `SourceItemProcessStatus`，`SessionFactory` 指 `async_sessionmaker[AsyncSession]`，`Checkpoint` 指 `Callable[[], Awaitable[None]]`。组件可在同一工作区共享，所有条目数据仅存在于一次调用内。
+[Web Crawl](../../backend/app/services/sources/web_crawl.py) 导入两个索引内部模块。已有跨模块依赖，尚未发现循环导入。只调整职责归属与导入路径。
 
-```python
-@dataclass(frozen=True, kw_only=True)
-class IngestClaim:
-    source_uid: str
-    source_item_uid: str
-    source_type: SourceType
-    target: IndexTarget
-    title: str
-    storage_key: str | None
-    item_hash: str
+1. 新建 `backend/app/services/document_codec.py`，迁入 `encode_document(document) -> DocumentContentInternal` 与 `decode_document(data, *, title, source_type) -> ParsedDocument`。仅依赖数据类型，供 `indexing/content.py` 和 `sources/web_crawl.py` 直接使用。事务、文件读取和解析器留在原服务。
+2. `indexing/lifecycle.py` 保留 `CLAIMABLE_STATUSES`、`ACTIVE_STATUSES`。仅网页使用的 `INDEX_BUSY_STATUSES`（PROCESSING、PAUSE_REQUESTED、PAUSED）和 `CRAWL_REFRESH_STATUSES`（PENDING、FAILED、COMPLETED）移到 `web_crawl.py`，由网页模块定义刷新和过期页清理规则。
+3. 将 [models.py](../../backend/app/services/indexing/models.py) 的 `IngestStateChanged` 移到 [core/exceptions.py](../../backend/app/core/exceptions.py)，改名 `IngestClaimConflictError(status)` 并保留 `.status`。同处收纳 `IngestSourceMissing(LookupError)`。同步修改生命周期、编排器、暂停端点和测试中的引用。
+4. 验证章节、页边界和空正文往返，网页 304 仅更新元数据，忙碌时不改正文，写入失败回滚。哈希改变、状态冲突或完成更新未命中后仍读到 PROCESSING 均发 `ITEM_SKIPPED`，不得调用 `fail`。条目丢失、来源缺失 404 和 `DocumentPausedException` 各走原路径。
 
+## P3.6 缺陷修复
 
-class IngestStateChanged(Exception):
-    def __init__(self, status: Status) -> None:
-        self.status = status
-        super().__init__(status.value)
+在包含 P3.5 收尾的基线上独立修复，A、B 先后改动同一管理器，C 可独立评审。A、B 的冲突判断与队列退出是修复目标，下文的字段名、预留槽位和重连间隔为建议实现。每项单独记录基线、行为差异和验证结果。三项均在 P4 前处理，沿用单进程 Job 管理，不引入跨进程调度、持久化事件队列或 RAGRuntime。
 
+### A 同源任务冲突
 
-@dataclass(frozen=True, kw_only=True)
-class SourceItemLifecycle:
-    session_factory: SessionFactory
+Bug 1 涉及的[三个启动端点](../../backend/app/api/admin/endpoints/source.py) 都使用 `source_rag:{source_uid}`。当前 [RAGJobManager.start_job](../../backend/app/services/jobs/rag_job_manager.py) 见到活跃组就返回旧任务，可能让未执行的请求收到 202。保留来源级互斥以防抓取和索引并发写入，另外比较请求是否等价。
 
-    async def claim(
-        self, *, source_uid: str, source_item_uid: str, resume_only: bool = False,
-    ) -> IngestClaim | Status: ...
-
-    async def request_pause(
-        self, *, source_uid: str, source_item_uids: Sequence[str],
-    ) -> dict[str, Status]: ...
-
-    async def checkpoint(self, claim: IngestClaim) -> None: ...
-    async def complete(self, claim: IngestClaim) -> None: ...
-    async def fail(self, claim: IngestClaim) -> bool: ...
-
-
-@dataclass(frozen=True, kw_only=True)
-class DocumentContentService:
-    session_factory: SessionFactory
-    file_storage: FileStorage
-    file_parser_factory: FileParserFactory
-
-    async def load(self, claim: IngestClaim) -> ParsedDocument | None: ...
-    async def prepare_missing(
-        self, claim: IngestClaim, *, checkpoint: Checkpoint,
-    ) -> ParsedDocument: ...
-
-
-@dataclass(frozen=True, kw_only=True)
-class SourceItemIndexingService:
-    lifecycle: SourceItemLifecycle
-    contents: DocumentContentService
-    indexer: DocumentIndexer
-```
-
-领取成功后，在同一事务内通过 `SourceCRUD.get_source_and_item_by_uid` 取出 `Source.uid/source_type/collection_name` 及 `SourceItem.id/uid/title/filename/storage_key/origin_url/item_hash`。将 `SourceItem.id` 映射到 `source_item_id`，与 `collection_name`、`filename`、`origin_url` 一起构造 [IndexTarget](../../backend/app/rag/indexing/models.py)。沿用库中已有的 `item_hash`。快照不含正文、ORM 对象、会话或任务对象。事务退出成功后才把快照交给 worker。
-
-未领取到时，按相同 UID 对查询状态。条目存在则返回 `Status` 供编排层发送跳过事件，缺失则抛 `LookupError`。调用方用 `isinstance(result, IngestClaim)` 区分。领取事务内出错或提交失败时调用方没有写入权。
-
-### 3. DocumentContent 生命周期
-
-[DocumentContent](../../backend/app/db/models.py) 表示当前来源内容经解析后可供重建索引的正文与结构信息。记录存在代表已生成内容，空字符串也是有效正文。是否可检索只由条目的 `COMPLETED` 状态决定。
-
-| 时机 | 行为 |
-| --- | --- |
-| [本地上传](../../backend/app/services/sources/file_upload.py) | 保存原文件并创建 `PENDING` 条目。上传请求不解析、不额外投递任务。 |
-| 首次索引或缓存缺失 | `load` 在独立读会话取内容。缺失时由编排层发原有解析进度，再调用 `prepare_missing`。仅 `LOCAL_FILE` 可读文件补齐，其他来源缺失时报错，不在索引任务中重新抓取。 |
-| 网页新增或正文变化 | 同一页面事务保存条目、内容与 `PENDING`，任一步失败一起回滚。保留网页 Markdown 哈希与抓取元数据规则。 |
-| 304 或正文未变 | 304 仅更新抓取元数据。其他响应先跳过忙碌条目。哈希未变时保留内容，已完成条目跳过，其余可处理条目按原逻辑回到 `PENDING`。 |
-| 暂停、失败、恢复 | 已提交的内容可复用。若在文件读取后、内容写入前暂停，下次仍需解析。重建片段不得清空正文。删除条目沿用外键级联。 |
-
-**共用编码**。在 `content.py` 提供 `encode_document(document: ParsedDocument) -> DocumentContentInternal` 和 `decode_document(data: DocumentContentInternal, *, title: str, source_type: SourceType) -> ParsedDocument`。正文取 `document.text`，元数据仅含 `sections=[asdict(s) for s in document.sections or []]` 和 `page_boundaries=document.page_boundaries or []`。读取旧记录时允许缺少元数据，空集合恢复成 `None`，非空值恢复成 `ParsedSection` 列表与整数边界元组。标题和来源类型取快照，不新增字段或丢弃章节锚点。
-
-**本地路径**。将原 `_ensure_parsed_document`、`_parse_local_file_source_item` 和两个 `_restore_*` 的职责迁出编排器。
-
-1. `load` 按条目 ID 取 `content, metadata_json`，在会话内转成普通值，退出后解码。使用 `one_or_none()` 区分无记录和重复数据。无记录返回 `None`，重复则明确报错。
-2. `prepare_missing` 检查来源、`storage_key` 与文件名。沿用 `load_file(key=...)`，读取后执行 `await checkpoint()`，再按 `Path(filename).suffix.lower()` 选择解析器。用 `asyncio.to_thread(parser.parse, file_input=..., filename=...)` 完成解析。该阶段不持有会话，不改变重命名或解析策略。
-3. 编码后开启新的写事务。仅当条目 ID、UID、原 `item_hash` 匹配，状态仍为 `PROCESSING` 或 `PAUSE_REQUESTED` 且尚无内容时写入。采用带 `NOT EXISTS` 条件的 `INSERT … SELECT`，元数据按 ORM 的 JSON 列类型绑定。解析期间到达的暂停允许先保存解析成果，提交后立即检查暂停。若未插入，先退出事务，执行 `checkpoint()`，再调用 `load` 复用已提交内容。仍然缺失则报错，禁止用旧解析结果覆盖。成功保存后直接返回本次解析结果。
-4. Web Crawl 在 `_sync_crawled_page_with_crud` 新增、更新两处使用相同的 `encode_document` 和原 `SourceCRUD.upsert_document_content`。复用所在页面事务，禁止调用本地补齐方法或另开写事务。来源条目的抓取元数据与文档结构元数据分开保存。
-
-**数据库决定**。ORM 的 `uselist=False` 没有对应的数据库唯一约束。P3.5 保持当前表结构，单次条件插入仅保护本地补齐路径。Web 更新也应显式检查内容查询至多一行，遇到重复即回滚，不自行择一或删除。补充 `UNIQUE(source_item_id)` 留给独立迁移，届时先查重并决定冲突处理方式。
-
-### 4. 状态转换与事务归属
-
-沿用六种持久化状态和现有 `IngestStage`。在 `lifecycle.py` 用命名常量和明确操作集中表达以下前置条件。上层仅选择普通索引或恢复，移除透传任意 `allowed_statuses` 的能力。
-
-| 动作 | 允许的原状态 | 更新结果与未命中处理 |
+| 已通过端点校验的请求 | 在 `_lock` 内执行的操作 | HTTP 结果 |
 | --- | --- | --- |
-| 普通领取 | `PENDING / PAUSED / FAILED` | 变为 `PROCESSING`，未命中按第 2 节处理。 |
-| 显式恢复 | `PAUSED` | 变为 `PROCESSING`。保留路由原有的非暂停项 400 校验，执行时仍条件领取。 |
-| 请求暂停 | `PROCESSING` | 变为 `PAUSE_REQUESTED`，其他状态不变。返回当前来源内仍存在的目标及其实际状态，跳过缺项。 |
-| 确认暂停 | `PAUSE_REQUESTED` | 检查点提交 `PAUSED` 后才抛 `DocumentPausedException`。 |
-| 完成发布 | `PROCESSING` | 条件更新为 `COMPLETED`。未命中时处理晚到的暂停或按实际状态跳过。 |
-| 执行失败 | `PROCESSING / PAUSE_REQUESTED` | 只允许已领取且发生普通异常的 worker 尝试置为 `FAILED`。未命中不覆盖其他终态。 |
-| 网页内容刷新 | `PENDING / FAILED / COMPLETED` | 按第 3 节决定是否置为 `PENDING`。`PROCESSING / PAUSE_REQUESTED / PAUSED` 禁止替换内容及清理过期条目。 |
+| 本组没有 QUEUED 或 RUNNING 任务 | 登记 Job、占用组并创建唯一 runner | 202，新 `jobUid` |
+| 同来源、同类型、相同目标集合、执行参数相同 | 复用原 Job，保留原目标顺序和进度 | 202，原 `jobUid` |
+| 其他同组活跃请求，含部分重叠的目标 | 抛 `RAGJobConflictError`，不排队、不合并、不启动 runner | 409，提示来源正忙，待当前任务结束后重试 |
 
-网页刷新继续由页面事务负责，复用 `lifecycle.py` 中的忙碌状态集合。对已有条目改变正文或将其置回待处理时，按条目 ID、原哈希及允许状态条件更新，未命中则跳过且不写正文。仅更新抓取元数据时不得带上旧状态。保留 [SourceItemService](../../backend/app/services/sources/source_item.py) 的删除规则，暂停完成的条目允许用户删除，网页自动清理不得删除。
+1. 保留 `valid_source_item_uids`、`valid_source_items` 的数量、归属和缺项校验。去重后用 `frozenset` 比较目标，不能重排 runner 入参。`resume_ingest` 仍先校验 PAUSED，已被领取时仍可返回 400。暂停接口不经过 Job 创建。
+2. 在 `start_job` 和 `RAGJob` 增加可选 `crawl_config` 值快照，仅用于内部比较，字段排除在 `repr` 之外。`sync_web_crawl` 传入已验证 `WebCrawlConfig.model_dump(mode="json")` 的独立副本，按值比较，不写日志、响应或异常。普通索引与恢复的快照为 `None`，仅比较来源、类型和目标。保留无分组行为和按 `job_uid` 清理组的保护。
+3. `sync_web_crawl`、`indexing_documents`、`resume_ingest` 共用领域冲突到 HTTP 409 的映射，声明 `responses`，沿用 `detail: string`，成功仍返回 `RAGJobStartResponse`。[前端请求层](../../frontend/src/console/services/sources/source-jobs.ts) 在 `unwrapApiData` 丢失 HTTP 状态前识别 `response.status`，避免按错误文案判断。
+4. [Store](../../frontend/src/console/stores/source.ts) 以返回的 `jobUid/jobType/sourceUid/sourceItemUids` 登记活跃任务。202 只表示受理，移除按请求列表预写 processing 的操作，条目状态由 SSE 与查询校正。[Runtime](../../frontend/src/console/composables/sources/useSourceItemsRuntime.ts) 不在请求前清零，同一 Job 复用连接和进度，早到的条目终态不能被迟到的启动响应覆盖。409 提示并刷新活跃任务与当前列表，连接真实任务，不自动重发。
+5. [条目映射](../../frontend/src/console/services/sources/source-mappers.ts) 只对 pending、failed 提供索引，paused 走恢复，completed 暂无重建能力。由 [SourceItemsView](../../frontend/src/console/views/sources/SourceItemsView.vue) 将来源忙碌状态传给[条目表](../../frontend/src/console/components/sources/SourceItemsTablePanel.vue)和[工具栏](../../frontend/src/console/components/sources/SourceItemsToolbar.vue)，覆盖单条、批量、恢复与抓取。保留暂停入口，其他来源互不影响。`isMutating` 仅覆盖请求期间。
 
-#### 数据访问和事务
+验收时用阻塞 runner 固定并发顺序，分别核对 QUEUED 和 RUNNING 两种情况。同目标乱序与重复 UID 仅执行一次。A 运行时请求 B、A+B、另一类型或不同抓取配置均冲突，原任务不受影响，终态后能重新启动。两个页面竞争时，失败方不显示虚假进度。调整 [已有互斥测试](../../backend/tests/unit/test_rag_jobs.py) 中跨类型 `second is first` 的旧断言，同时保留等价复用、互斥和释放检查。同步调整 [Store 测试](../../frontend/tests/unit/console/source-store.test.ts) 对预写状态的旧预期。
 
-Lifecycle 与内容服务的每个写操作使用 `async with session_factory() as session, session.begin():`，只读操作使用 `async with session_factory() as session`。实施时注入提交异常发现，当前 SQLAlchemy 的 `async_sessionmaker.begin()` 在事务退出抛错时会跳过后续的会话退出。分开两个上下文，确保提交异常时外层仍关闭会话。验收时跟踪异常回执前的会话关闭次数。在上下文内创建 `SourceCRUD(session)`。业务组件的方法负责结束事务，再返回结果或发事件。特殊情况是 Web Crawl 的内容写入，它复用当前页面事务。不要在 worker 外层保持长会话，也不把已回滚的会话带进失败处理。
+### B 慢订阅者退出与恢复
 
-| `SourceCRUD` 目标操作 | 实现和返回约定 |
-| --- | --- |
-| `claim_source_item_for_ingest(*, source_uid, source_item_uid, allowed_statuses) -> bool` | 沿用来源子查询及单条条件 UPDATE。允许状态由 Lifecycle 显式传入，不在 CRUD 通过 `allowed_statuses or ...` 回退。领取与读取快照同事务，删除旧的带正文预加载路径。 |
-| `get_ingest_state(*, source_item_id, source_item_uid) -> tuple[Status, str] \| None` | 返回状态和当前内容哈希的列投影，不返回 ORM。条目缺失抛错由 Lifecycle 负责。 |
-| `try_transition_item(*, source_item_id, source_item_uid, item_hash, allowed, status) -> bool` | 基于原 `_try_transition_item` 合并三个终态写方法。WHERE 同时限定 ID、UID、原哈希和允许状态，`rowcount == 1` 才算命中。参数由 Lifecycle 解包传入，禁止把 `IngestClaim` 导入 CRUD。 |
-| `request_pause_for_items(*, source_uid, item_uids, expected, requested) -> int` 和 `list_item_statuses(*, source_uid, item_uids) -> dict[str, Status]` | 前者替换 `bulk_update_source_items_status` 并返回实际更新数。后者在同一事务内回读当前来源的目标 UID 和状态，键可以少于请求 UID。 |
-| `get_document_content(*, source_item_id) -> DocumentContentInternal \| None` 和 `insert_missing_content(*, source_item_id, source_item_uid, item_hash, allowed, data) -> bool` | 前者只查内容两列，后者按第 3 节用 `DocumentContentInternal` 条件插入，返回是否写入。 |
-| `update_crawled_item_if_idle(*, source_item_id, item_hash, allowed, values) -> bool` | 网页刷新专用的条件 UPDATE。`item_hash` 是旧值，`values` 仅含本次实际变更的列。先更新条目，命中后才在相同事务内更新正文。 |
+Bug 4 的触发条件是订阅队列已满。`_emit` 只移除订阅者，后续 `_notify_job_finished` 无法唤醒它。现有 `_put_finish_signal` 还可能丢弃最早事件，使客户端误以为已经连续消费。
 
-**检查点**。通过短读会话读取身份、状态及哈希。只有身份匹配、哈希未变且状态为 `PROCESSING` 时才能继续。若为 `PAUSE_REQUESTED`，结束读会话，另开短写事务尝试确认暂停。提交成功后在事务外抛暂停异常，避免异常触发回滚。未命中时重新读取并按实际状态处理。若已转到 `PAUSED`、`COMPLETED`、`PENDING` 或 `FAILED`，抛 `IngestStateChanged(actual)`，由编排层发送一次跳过事件。哈希变化同样停止，不写失败状态。条目缺失按失败且状态未知处理。
+1. [管理器](../../backend/app/services/jobs/rag_job_manager.py) 保持 100 条业务事件容量，队列额外预留 1 格给 `None`。先将带序号事件写入 500 条回放缓存。达到业务上限时不再向该队列写新事件，在锁内移除并 `put_nowait(None)`，只终止该订阅。广播不等待消费者。
+2. 溢出和正常结束共用一次性移除与通知逻辑。保留 `subscribe` 在同一锁内截取历史与注册的边界，已终态只回放，断开时 `finally` 幂等移除。队列内旧事件按序送完再退出，不伪造任务终态、不丢弃队首。
+3. [SSE 端点](../../backend/app/api/admin/endpoints/source_sse.py) 维持 `Last-Event-ID` 及严格大于该序号的回放。[客户端](../../frontend/src/console/api/sources.ts) 已支持该请求头。`useSourceItemsRuntime.ts` 在事件成功应用后记录序号。流提前结束时刷新工作区和活跃 Job，同一 Job 仍活跃才用最后已处理序号重连，按 1、2、4 秒退避，连续失败最多重试 3 次。先释放旧 controller，清理时核对对象身份，避免覆盖新连接。
+4. 页面切换、卸载或主动取消时停止重连。任务结束后以服务端列表校正。正常断流或失败后重新查询仍活跃的任务，避免把单个订阅结束解释为整个任务结束。若首条回放序号超过预期下一条（首次订阅从 1 开始），或重试耗尽，停止回放，刷新服务端状态并提示进度可能不完整，避免用旧事件覆盖新快照。无需改变 SSE 消息结构。
 
-**完成与失败竞争**。`complete` 自身执行最后一次检查点，随后条件发布。零行时结束写事务，重新检查并优先确认晚到的暂停。其他状态冲突统一抛 `IngestStateChanged` 供编排层跳过，禁止重试发布或写失败覆盖。即使重读又见 `PROCESSING`，此次完成操作已失去依据，也要停止。`fail` 仅在新事务提交成功后返回 `True`。数据库异常向上传递，编排层记录原始错误与状态写入错误。
+验收时先消费第 1 条，再阻塞该订阅并连续发到 102。慢端依次收到 2–101 后在超时内结束，从 101 续接可收到 102。快端持续收到全部事件，runner 正常结束，订阅集合清空。另核对刚好满载时正常结束、失败、取消、缓存截断与前端主动断开。
 
-#### 批量暂停
+### C 删除与领取竞争
 
-仅 `POST /admin/source/{source_uid}/document/pause` 采用 Best Effort。每个条目独立响应暂停，单个条目消失不应阻止其他 worker 收到请求。保持请求体 `itemUids` 和响应类型 `IngestPausedResponse[]`，调用方按 UID 对应结果，不能假定等长。
+[条目删除](../../backend/app/services/sources/source_item.py) 先读 ORM 状态，再删向量，最后按 ID 删除 SQL 行。期间 worker 可以成功领取。只改最后一条 DELETE 无法保护已删向量。[过期网页清理](../../backend/app/services/sources/web_crawl.py) 先删 SQL 再尝试清向量，失败时丢失映射。两条路径都要在任何外部副作用前取得排他权，保留中断后的重试依据。
 
-1. [pause_ingest](../../backend/app/api/admin/endpoints/source.py) 保留身份、来源校验和 `ValidSourceDeps`。为暂停单独接收原 `Body(..., alias="itemUids", embed=True)`，保留原描述及格式校验。先按原始数量检查 `MAX_INGEST_SOURCE_ITEMS`，超限仍为 400，再按首次出现顺序去重。移除传给编排器的 `source_crud` 和 ORM 列表。暂停不再使用会因缺项整批报错的 `valid_source_items` 或 `valid_source_item_uids`，不放宽其他端点。
-2. `SourceItemLifecycle.request_pause` 用一个短事务对本来源、目标 UID 且状态为 `PROCESSING` 的行执行一次条件 UPDATE，再按同一来源和 UID 集合回读**所有仍存在的目标**，回读不限制状态。已是 `PAUSE_REQUESTED` 的条目重复请求保持幂等。若完成先提交，返回 `COMPLETED`。更新数只用于日志。数据库执行或提交失败时整批回滚并传播错误，不发送成功回执。
-3. 来源不存在仍为 404。对非空请求回读无目标时，区分来源已消失和条目全部缺失，可在同一事务内复核来源。条目在请求前已删除、在校验后被删除或属于其他来源时统一省略，既不抛缺项异常，也不泄露其他来源的状态。来源有效时，空请求或无匹配均返回 `200 []`。
-4. 提交成功后，编排层按去重后的请求顺序仅为 `uid in statuses` 的条目构造回执。保留四个字段和原别名。实际为 `PAUSE_REQUESTED` 时返回等待检查点的消息，其他状态沿用无运行任务可暂停的消息。回执是本次事务的快照，最终暂停由检查点确认。
+**待确认的方案**是在 `SourceItemProcessStatus` 中增加 `DELETING`，表示已取得删除权、清理尚未完成。现有领取白名单和检索时的 COMPLETED 过滤可自然排除它。代价是公开枚举新增 `deleting`，旧程序可能无法读取残留记录。P3.5 仍保留六态。实施 C 前核对实际 SQLite 枚举约束、升级与回退路径，单独确认该契约变化。A、B 可先开展。
 
-#### 前端 Store 校正
+若采用该方案，按以下次序实现。
 
-仅修改 [source.ts 的 pauseItems](../../frontend/src/console/stores/source.ts#L199)。保留 `withMutation` 和 `Promise<IngestPausedResponse[]>`。当前页面的单条暂停同样走此路径。
+1. 在 `services/sources/` 提供按 `source_uid` 和 `source_item_uid` 删除的共享操作，由 `main.py` 和 `api/deps.py` 注入会话工厂、文件和向量存储。手动删除和 `_delete_stale_source_item` 走同一操作。请求层负责权限，独立短事务负责提交，禁止依赖请求退出时才提交删除权。
+2. [SourceCRUD](../../backend/app/crud/source.py) 用来源、条目 UID 和允许状态做一次条件 UPDATE，命中后同事务读取条目 ID、集合、向量 ID、文件 key，提交后才执行清理。手动允许 PENDING、FAILED、COMPLETED、PAUSED，自动清理排除 PAUSED。未命中重读，缺失返回 404，忙碌返回现有 `SourceItemDeleteConflictError` 对应的 409，自动清理遇忙跳过。网页刷新、304 和清理均不得复活删除中的条目。
+3. 同一应用实例对同一来源的删除操作串行化，覆盖手动删除、自动清理及整源删除入口，避免重复清理。活跃删除拒绝重入，执行已退出但仍为 DELETING 时允许用户对原 UID 重试。进程内互斥仅协调重复清理，领取竞争由数据库裁决。取消时等待已提交给线程的外部操作结束再释放互斥。
+4. 先按已记录 ID 清理向量，再清理文件，最后按来源、ID、UID 和 DELETING 条件删除 SQL 行，级联清理正文与片段。向量 ID [由条目数字 ID 和分块序号生成](../../backend/app/rag/indexing/indexer.py)，保留映射至清理完成可避免旧重试误删复用 ID 的新数据。外部对象已缺失按已清理处理。清理异常或最终提交失败保留删除意图及映射，返回可追踪错误，禁止假报成功或回写 COMPLETED。
+5. 同步 `core/constants.py`、[ORM](../../backend/app/db/models.py)、必要的 Alembic 迁移、OpenAPI、前端生成类型、`source-display.ts`、`source-mappers.ts` 和中英文文案。列表显示删除中，提供重试，禁用索引、恢复、重命名与下载，服务端同样保护写入。保留成功响应的计数及 `fileDeleted` 语义。
 
-- 移除请求前把所有目标标成 `pause_requested` 的乐观写入，沿用 `isMutating` 表示请求进行中。用去重后的请求 UID 集合与响应的 `sourceItemUid` 集合求差。按 UID 应用已返回的 `processStatus`，不让晚到的回执覆盖请求期间 SSE 已更新的条目。
-- 回执齐全时不额外请求。出现缺项时仅刷新一次该来源，复用 `loadSourceItemsRequest(sourceUid)`。只校正暂停回执明确省略的 UID，列表中找到则合并，仍缺失则移除对应本地条目。该查询只取前 100 条，不能仅凭分页缺失删除其他条目或覆盖较新的 SSE 更新。刷新失败时保留已确认的回执，提示列表刷新失败，不重发暂停请求。
-- 暂停请求失败时保留原状态和期间收到的 SSE 更新，向 `withMutation` 重新抛出原错误。网络异常可能发生在服务端提交之后，可尝试刷新一次该来源，刷新失败不能掩盖暂停错误。
+验收时用隔离 SQLite 双会话分别控制提交次序。领取先赢时删除 409，向量、文件和 SQL 均未改变。删除先赢时领取失败、检索不可见。验证暂停条目手动可删、自动保留，重复删除不会并行执行。分别在取得删除权的提交、向量部分删除、文件清理和最终提交注入失败，重试后无残留，未误删新条目。覆盖现有库升级及仍有删除中条目时的回退限制。
 
-#### 适用范围
+## 验证与交付
 
-`IngestClaim` 是普通快照，`item_hash` 用于检测内容变化，不代表 worker 身份。同一条目在相同内容下重新领取，单凭状态和哈希无法识别旧执行者。继续依赖当前同来源 Job 互斥和条件领取，不主动接管 `PROCESSING` 或 `PAUSE_REQUESTED`。不新增执行者 ID、租约、心跳、自动解锁、独立解析任务、内容版本表或 P4 Runtime。强制退出可能留下占用状态，单独记录，不能声称已支持崩溃恢复。
-
-### 5. 编排、事件与装配
-
-`ingest_source_items(*, source_uid, source_item_uids)` 与 `resume_source_items(...)` 保留对外使用的参数，内部共用 `_run_ingest(..., resume_only: bool)`。继续使用 5 个并发名额、队列和 `WorkerDone`。单篇处理只编排调用与事件，以下省略日志和完整的 `RAGSyncEvent` 构造。事件函数名用于说明意图，不要求逐个新增函数。
-
-```python
-async def _process_single_document(
-    self, *, source_uid: str, source_item_uid: str, resume_only: bool = False,
-) -> AsyncIterator[RAGSyncEvent]:
-    claim = None
-    try:
-        result = await self.lifecycle.claim(
-            source_uid=source_uid, source_item_uid=source_item_uid,
-            resume_only=resume_only,
-        )
-        if not isinstance(result, IngestClaim):
-            yield _skipped_event(source_uid, source_item_uid, result)
-            return
-        claim = result
-        checkpoint = partial(self.lifecycle.checkpoint, claim)
-        await checkpoint()
-        yield loading_event()
-        document = await self.contents.load(claim)
-        if document is None:
-            yield parsing_event()
-            document = await self.contents.prepare_missing(claim, checkpoint=checkpoint)
-        await checkpoint()
-        async for progress in self.indexer.index(
-            target=claim.target, document=document, checkpoint=checkpoint,
-        ):
-            yield _to_index_event(
-                progress, source_uid=source_uid, source_item_uid=source_item_uid,
-            )
-        await self.lifecycle.complete(claim)
-    except DocumentPausedException:
-        yield paused_event()
-    except IngestStateChanged as conflict:
-        yield _skipped_event(source_uid, source_item_uid, conflict.status)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        # 记录原始异常并生成 error_id，失败状态写入异常也要记录
-        yield await self._failure_event(source_uid, source_item_uid, claim, exc)
-    else:
-        yield completed_event()
-```
-
-- `_failure_event` 仅在取得快照后尝试 `lifecycle.fail`。只有更新命中并提交后，事件才带 `FAILED`。未领取、目标缺失、更新零行或状态写入异常时，保留 `ITEM_FAILED`、原错误消息与 `error_id`，`source_item_status=None`。取消继续向上传播。
-- 保留 `SYNC_START` 和 `SYNC_COMPLETE`，每个正常结束的 worker 只发送一种终态。完成同时增加 `completed`、`indexed`，暂停、跳过、失败各自计数。Job 完成不等于全部条目成功。保留队列收尾、SSE 回放、订阅断开与任务取消的区分。
-- 保留加载 0.01、仅缺内容时解析 0.15、分块 0.3、准备 0.5、批次 `0.5 + completed_batches / total_batches * 0.4` 和发布后 1.0。P3 检查点在 `PREPARING` 事件之后、清旧之前，以及每批开始前。空文档仍清旧且无批次事件。末批或空文档均由 `complete` 进行最终暂停检查。
-- `request_pause_ingest(*, source_uid: str, source_item_uids: list[str]) -> list[IngestPausedResponse]` 仅负责调用 Lifecycle 并转换响应。移除旧 `_resolve_source_and_item`、解析与恢复方法、`_pause_checkpoint` 和 `_read_status_or_pause`，不要保留两套状态判断。
-
-**装配**。在 `app/services/indexing/__init__.py` 导出两个新服务及原编排器。保留原 `DocumentIndexer` 实例和所有 `app.state` 键。以下构造仅在原入口处展开，不新增全局实例。
-
-```python
-indexing_service = SourceItemIndexingService(
-    lifecycle=SourceItemLifecycle(session_factory=session_factory),
-    contents=DocumentContentService(
-        session_factory=session_factory,
-        file_storage=file_storage,
-        file_parser_factory=file_parser_factory,
-    ),
-    indexer=indexer,
-)
-```
-
-[Web](../../backend/app/main.py) 用已有组件，[Benchmark](../../backend/benchmarks/rag/runner/tadaask.py) 用本工作区的 `async_session` 和原解析工厂，[runtime_overrides](../../backend/tests/conftest.py) 用临时资源。Benchmark 仍经业务服务处理上传后的文档，只有本轮所有文档均完成、无失败、暂停或跳过才写入新清单。禁止改变 `index.json` 格式、已建索引复用、检索参数、模型预算与评分。
-
-### 6. 实施顺序
-
-1. **核对基线**。在仓库根目录运行 `git status -sb --untracked-files=all`、`git log -5 --oneline --decorate`，确认存在 `backend/app/rag/indexing/indexer.py` 和 P3 的条件更新。按 [PROGRESS.md](PROGRESS.md#下一会话从这里开始) 选择包含 P3 的起点。执行第 7 节的修改前命令。
-2. **先落实批量暂停与 Store 校正**。增加 `lifecycle.py` 的暂停操作及 CRUD，更新暂停专用校验和部分回执转换。先在原编排器构造函数内用已有 `session_factory` 创建 Lifecycle，保留原调用方式。同步调整 `frontend/src/console/stores/source.ts` 的 `pauseItems`，按第 7 节验证两种提交顺序、部分返回和前端错误路径，复核 OpenAPI。
-3. **统一内容处理**。实现 `models.py`、`content.py`、内容查询与条件插入。Web Crawl 先改为共享编码，保留页面事务。完成独立的本地加载、解析和持久化，先不切换 worker，保证业务入口可运行。
-4. **切换生命周期与 worker**。领取、检查点、完成和失败与单篇编排一起切换。按第 5 节一次更新构造签名、包导出、Web、Benchmark、夹具，移除过渡装配。落实网页刷新条件更新。迁移 [test_indexing.py](../../backend/tests/unit/test_indexing.py) 两处构造，暂停检查改为用已领取快照请求并确认暂停，保留恢复和失败断言。该文件及 [test_database.py](../../backend/tests/integration/test_database.py) 的直接领取调用适配显式前置状态，保留独占领取与跨会话断言。
-5. **收尾**。移除已无调用方的 `get_source_and_item_with_content_by_uid`、无条件的 `update_source_item_status`、原批量暂停方法、旧终态方法及失效导入。保留来源读取、删除和网页处理仍使用的方法。检查三处装配和 Benchmark，完成第 7 节验收。将实际分支、改动、结果及未覆盖项写回进度文件，P4 另行设计。
-
-### 7. 验收与验证
-
-| 核对场景 | 预期结果 |
-| --- | --- |
-| 本地首次、恢复与重试 | 上传不解析。首次只解析一次并提交。缓存命中不读文件、不触发解析进度。空正文有效，章节、页边界、锚点与 P3 一致。模拟文件读取后暂停及解析中暂停，分别验证未缓存和已缓存的恢复。 |
-| 网页路径 | 新增与内容变化同事务提交正文和待处理状态。内容写入失败整页回滚。304、相同哈希、忙碌及已暂停条目遵守第 3–4 节。缺失正文不调用文件解析器，重复记录不静默选取。 |
-| 并发与暂停回执 | 在临时文件 SQLite 中用不同会话安排先后顺序。完成先提交，回执为 `COMPLETED`。暂停先提交则返回 `PAUSE_REQUESTED`，末次检查只产生暂停。混合状态返回实际值，重复暂停幂等，重复 UID 保序去重。 |
-| 批量缺项与回滚 | A–D 正在处理，E 在请求前或来源校验后被删，返回 200 和 A–D 四条回执，另开会话确认四条均为 `PAUSE_REQUESTED`。跨来源 UID 不返回也不更新。有效来源全缺或空列表返回 `200 []`，无来源 404，超限 400。模拟 UPDATE 后查询失败，验证整批回滚。 |
-| Store 状态 | 完整回执零额外刷新，部分或全缺回执只刷新一次。核对单行暂停、缺项清理、分页外条目保留、请求失败、刷新失败和 SSE 先到的场景。不得遗留乐观写入的暂停中状态，或把终态回退为暂停中。 |
-| 条件领取与终态 | 重复领取仅一个成功。状态冲突跳过，不覆盖已完成或已暂停条目。未领取、失败更新零行、失败提交异常都不伪报落库状态。正常异常仅计一次失败，取消不伪造终态。 |
-| 事务与隔离 | 阻塞文件读取、解析和嵌入，观察业务会话已关闭，另一会话可提交暂停。仅验证写锁不足以证明会话关闭，可记录会话上下文进入和退出顺序。另一个条目和另一工作区不受影响。 |
-| P3 回归 | 51 段分两批，核对末批暂停与第二批向量部分失败。SQL 映射保留，重试清旧，完成前检索不可见。Web 上传、索引、Fast 检索、删除可用。Benchmark 用新临时工作区实际走 `prepare_corpus`，成功才写清单，再验证复用。 |
-
-**执行约定**。在 `backend/` 运行，使用已有开发环境和隔离数据。若缺依赖按仓库约定安装 dev 与 benchmark 依赖。下列第一条只在修改前执行一次，记录基线提交，若快照已存在先核对来源。P3 的快照另行保留。
+在 `backend/` 用隔离工作区和模拟组件。先从当前实现生成该修复的 OpenAPI 基线，同一终端保留 `$snapshot`。同一基线已有快照先核对并复用，跳过创建命令，避免覆盖历史证据。
 
 ```powershell
-uv run --no-sync python -c "import json, pathlib; from app.main import app; p=pathlib.Path('.pytest_cache/p35-openapi.json'); p.parent.mkdir(exist_ok=True); json.dump(app.openapi(), p.open('x', encoding='utf8'), sort_keys=True)"
+$snapshot = ".pytest_cache/openapi-$(git rev-parse --short HEAD).json"
+uv run --no-sync python -c "import json,pathlib,sys; from app.main import app; p=pathlib.Path(sys.argv[1]); p.parent.mkdir(exist_ok=True); json.dump(app.openapi(),p.open('x',encoding='utf8'),sort_keys=True,indent=2)" $snapshot
 ```
 
-步骤 2–4 优先跑下列第一组。修改前基线和最终收尾运行第二组、数据包校验及 Ruff。修改 Python 后先对实际变更的 Python 文件运行 `uv run ruff format`。
+按本次范围选择测试，P3.5 收尾与 C 用第一组，A、B 用第二组。若改动评测装配或索引实现，补跑 `uv run --no-sync pytest -q -m "not live" tests/unit/test_ingestion.py benchmarks/tests` 并执行 `uv run --no-sync python -m benchmarks.rag validate`。数据包校验不代表检索质量。按仓库约定仅格式化本次变更的 Python 文件，再做静态检查。
 
 ```powershell
-uv run --no-sync pytest -q -m "not live" tests/unit/test_indexing.py tests/unit/test_source_services.py tests/integration/test_database.py tests/integration/test_source_pipeline.py tests/integration/test_api.py
-uv run --no-sync pytest -q -m "not live" tests/unit/test_indexing.py tests/unit/test_source_services.py tests/unit/test_rag_jobs.py tests/unit/test_ingestion.py tests/unit/test_search.py tests/integration/test_database.py tests/integration/test_source_pipeline.py tests/integration/test_api.py benchmarks/tests
-uv run --no-sync python -m benchmarks.rag validate
-uv run --no-sync ruff check app tests benchmarks
+uv run --no-sync pytest -q -m "not live" tests/unit/test_indexing.py tests/unit/test_source_services.py tests/unit/test_search.py tests/integration/test_database.py tests/integration/test_source_pipeline.py tests/integration/test_api.py
+uv run --no-sync pytest -q -m "not live" tests/unit/test_rag_jobs.py tests/integration/test_api.py
+uv run --no-sync ruff check app tests
+uv run --no-sync python -c "import difflib,json,pathlib,sys; from app.main import app; old=pathlib.Path(sys.argv[1]).read_text(encoding='utf8'); new=json.dumps(app.openapi(),sort_keys=True,indent=2); print('\n'.join(difflib.unified_diff(old.splitlines(),new.splitlines(),lineterm='')))" $snapshot
 ```
 
-修改后对比公开契约，最后一条定位编排层残留依赖，预期无匹配（`rg` 退出码 1）。
+P3.5 收尾和 B 的 OpenAPI 差异应为空。A 只允许三个启动路由的 409 声明，C 按确认结果核对。P3.5 收尾后以下两次搜索均应无匹配（`rg` 返回 1）。
 
 ```powershell
-uv run --no-sync python -c "import json, pathlib; from app.main import app; old=pathlib.Path('.pytest_cache/p35-openapi.json').read_text(encoding='utf8'); assert old == json.dumps(app.openapi(), sort_keys=True), 'OpenAPI changed'"
-git diff --check HEAD
-git status --short --untracked-files=all
-rg -n 'AsyncSession|SourceCRUD|session_factory|\.commit\(|\.rollback\(|FileStorage|FileParserFactory|SourceType|app\.db\.models' app/services/indexing/source_item_indexing.py
+rg -n 'factory\.begin\(|IngestStateChanged' app/api/deps.py app/rag/storage/sqlite_index.py app/services/indexing
+rg -n 'services\.indexing' app/services/sources/web_crawl.py
 ```
 
-前端改动后在 `frontend/` 运行以下命令。已有 [Store 测试](../../frontend/tests/unit/console/source-store.test.ts) 覆盖常规暂停流程，部分回执和失败场景须另行核对。OpenAPI 结构应保持一致，结果条数和缺项语义须通过行为对照验证。
+涉及前端或契约时，在 `frontend/` 验证。仅当 API 契约变化时，按 [AGENTS.md](../../AGENTS.md) 启动更新后的本地 API（端口 8000），先运行 `pnpm update-api`，审查 `src/shared/api/generated/schema.ts` 的差异。
 
 ```powershell
-pnpm test:run tests/unit/console/source-store.test.ts
+pnpm test:run tests/unit/console/source-store.test.ts tests/unit/console/source-services.test.ts tests/integration/console/source-flow.test.ts tests/unit/shared/sse.test.ts
 pnpm typecheck
 ```
 
-验收时分别记录已有测试、隔离环境人工对照和未验证项。Smoke 仅检查数据包。按 [AGENTS.md](../../AGENTS.md) 和本地适用规则执行，新增用例前先说明场景并取得确认，不放宽断言。P3.5 仅调整暂停的部分返回语义和前端 Store 的暂停状态校正。保持 API 数据结构、SSE、页面、数据库结构、解析器、索引算法和依赖不变，不触发未经授权的真实模型调用。
+已有用例按契约变化更新，保留互斥、终态与回放等有效断言。新增测试前按本地约定说明场景并取得确认。缺少自动覆盖的竞争窗口用隔离实验验证，分别记录通过、未验证与失败项。每项收尾在仓库根目录检查 `git diff --check HEAD` 与 `git status -sb --untracked-files=all`，更新 [PROGRESS.md](PROGRESS.md)。未经明确授权不提交或推送。
 
-## 高优先级后续修复
+## 保留的后续事项
 
-**删除与领取竞争**单独安排在 P3.5 之后。[删除服务](../../backend/app/services/sources/source_item.py) 先在 Python 判断状态，再删除向量，随后由 [SourceCRUD](../../backend/app/crud/source.py) 按 ID 删除数据库行。若 worker 在检查后成功领取，删除流程仍可能清除其数据。仅给最后的 DELETE 增加条件无法保护此前已删除的向量。
-
-后续单独设计删除与领取的互斥机制，在任何外部清理之前取得排他操作权，并明确向量、SQL、文件分步失败后的恢复方式。验收覆盖领取先成功时删除返回 409 且数据完整、删除先取得操作权时领取失败，以及清理中断后的重试。
-
-## 检索后续优化（不纳入 P3.5）
-
-- **引用元数据**。评估 Chat 按最终 Top K 批量补查的成本、权限与版本一致性。检索层保留排名和评测映射，Chat 负责引用快照。
-- **调试信息**。如需对外开放，由 API 层定义独立响应模型、权限与脱敏规则，默认隐藏查询原文、扩展文本和内部标识。
+- **状态恢复**仍有限制，快照哈希无法区分内容相同的不同执行者。进程强杀可能留下 PROCESSING、PAUSE_REQUESTED。租约、崩溃接管、整源跨存储恢复和多进程调度另行设计。
+- **正文唯一性**尚无数据库约束，ORM 的 `uselist=False` 只描述对象关系。继续对重复正文报错并回滚。增加 `UNIQUE(source_item_id)` 前需查重并确定冲突处理方式。
+- **引用元数据**暂保留在 `SearchHit`，后续评估 Chat 按最终 Top K 批量补查的成本、权限与版本一致性。若迁移，检索层保留排名和评测映射，Chat 负责引用快照。
+- **调试信息**如需对外开放，由 API 层定义独立响应模型、权限与脱敏规则，默认隐藏查询原文、扩展文本和内部标识。
 
 ## 后续阶段待确认
 
+- **P3.6 C** 是否接受新增 `deleting` 枚举及旧客户端和回退兼容成本？见[删除方案](#c-删除与领取竞争)。
 - **P4** Runtime 如何区分自行创建与借用的资源？最小公共接口需要哪些能力？
 - **P5** 保留哪些 Web 与评测适配逻辑？采用哪组基线、容差和回归证据验收？
 

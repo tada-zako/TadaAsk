@@ -1,67 +1,79 @@
 # TadaAsk 后端架构升级进度
 
-**P3.5 已完成实施与离线验证，待人工评审。** P4 暂未开始。
+**P3.5 主体已实施并经过人工评审，两项收尾待做。P3.6 已规划，尚未实施。P4、P5 未开始。** 本次交接只更新文档，历史交付与本次基线复核分开记录。
 
 ## 下一会话从这里开始
 
-1. 读取 [AGENTS.md](../../AGENTS.md)、适用的本地规则和 [P3.5 详细设计](PLAN.md#p35-文档处理与业务事务)。核对 `git status -sb --untracked-files=all` 和 `git log -6 --oneline --decorate`。
-2. 当前分支 `codex/refactor-ingest-lifecycle` 从 P3 分支 `codex/refactor-rag-indexing@4725dd04` 创建。实施时本地 `main` 和本地记录的 `origin/main` 均为 `d28beb24`，尚不含 P3。本轮未合并或推送。用 `git diff 69eff463 1d6f98b4 -- backend frontend` 评审 P3.5 代码。
-3. 评审重点为暂停回执与 SSE 的先后顺序、快照条件更新、内容提交与状态竞争。后续优先单独处理[删除与领取竞争](PLAN.md#高优先级后续修复)，P4 的资源装配另行设计。
+读 [AGENTS.md](../../AGENTS.md)、适用的本地规则、[目标与边界](PLAN.md#目标与范围) 和 [P3.5 评审收尾](PLAN.md#p35-评审收尾)。在仓库根目录先核对分支、未提交改动和历史，避免用缺少 P3 的主线覆盖当前实现。
 
-## P3.5 提交与修改范围
+```powershell
+git status -sb --untracked-files=all
+git log -8 --oneline --decorate
+git diff HEAD -- backend/app/services/sources/web_crawl.py
+git diff --stat 69eff463 1d6f98b4 -- backend frontend
+```
 
-| 提交 | 交付 |
+1. 规划基线为 `codex/refactor-ingest-lifecycle@1dd30669`，从 `codex/refactor-rag-indexing@4725dd04` 创建。当时本地 `main` 与本地记录的 `origin/main` 均在 `d28beb24`。这是本地快照，合并情况以后续 Git 核查为准。交接前 `web_crawl.py` 已有 304 注释改动，保留用户工作区和未提交文档。
+2. 沿用包含 P3.5 的工作分支，在 `backend/` 按[验证与交付](PLAN.md#验证与交付)记录 OpenAPI 与定向测试基线。先修改 `get_db` 及 `SQLiteIndexStore` 两个写方法，验证提交异常清理，再处理编解码、网页策略和异常归属。完成后独立记录回归结果。
+3. 从包含上述收尾的基线开展 [P3.6](PLAN.md#p36-缺陷修复)。建议 A、B 用 `codex/fix-rag-jobs` 分步验证，C 用 `codex/fix-source-item-deletion` 单独评审。先解决 A、B。C 要在清理前取得删除权，公开枚举变更仍待确认。P4 设计另开会话，不在修复中改装配入口。
+
+## 重构目标与当前位置
+
+目标是在独立进程针对指定工作区完成索引与检索，Web、Benchmark 及未来工具复用同一套核心实现。保留模块化单体，基础设施显式注入，业务权限、会话和任务在上层。决策理由见 [PLAN.md](PLAN.md#关键决策及理由)。
+
+| 阶段 | 代码与证据 |
 | --- | --- |
-| `69eff463` | 实现前单独提交 PLAN.md 与 PROGRESS.md，在此提交采集本地快照 `backend/.pytest_cache/p35-openapi.json`，原 P3 快照保留。 |
-| `89de6b21` | [暂停端点](../../backend/app/api/admin/endpoints/source.py) 按原始请求数量检查上限并保序去重。[Lifecycle](../../backend/app/services/indexing/lifecycle.py) 与 [SourceCRUD](../../backend/app/crud/source.py) 在同一事务内更新并回读。[Store](../../frontend/src/console/stores/source.ts) 按 UID 校正回执和缺项。 |
-| `25754b31` | 新增[领取快照](../../backend/app/services/indexing/models.py)和[内容服务](../../backend/app/services/indexing/content.py)。本地按需解析并条件插入，网页复用编码和页面事务。 |
-| `634d703a` | 切换领取、检查点和终态事务。[编排器](../../backend/app/services/indexing/source_item_indexing.py) 仅持有业务组件和索引器。[网页刷新](../../backend/app/services/sources/web_crawl.py) 按原哈希及状态更新。同步修改包导出、Web、Benchmark、测试装配及已有领取用例。 |
-| `1d6f98b4` | 删除无调用方的旧预加载、批量暂停和无条件更新方法，保留来源读取、删除和网页处理所需的 CRUD。 |
+| P1 配置与资源 | PR #19 合入 `2e1f5dff`。[open_resources](../../backend/app/resources.py) 管理数据库、文件与向量存储。入口选择配置，退出时按逆序释放已登记的资源。 |
+| P2 混合检索 | PR #20 合入 `d28beb24`。[HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测复用。20 项定向非 Live 测试通过，四条执行路径的顺序、分数和扩展次数一致，已对照空范围、越界过滤、调试隔离、模型预算与 OpenAPI。 |
+| P3 索引构建 | 已实施并经人工评审。`4d12e158` 抽出 [DocumentIndexer](../../backend/app/rag/indexing/indexer.py)，`55969b1e` 接入 Service 与评测，`a468dd67` 清理旧路径，`4725dd04` 记录结果。32 项定向非 Live 测试、Smoke 10 条、Ruff 和 OpenAPI 对照通过。 |
+| P3.5 业务事务 | [主体交付与基线](#p35-主体交付与基线)已记录，评审后的 Bug 2、3 仍待实施。 |
+| P3.6 独立修复 | [待办与复现证据](#待办与复现证据)涵盖请求冲突、SSE 退出及删除竞争。 |
+| P4 / P5 | [Web](../../backend/app/main.py) 与 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍重复装配，评测建库仍用 Service。先确定 `app/rag/` 内 `RAGRuntime` 的最小接口与资源所有权，再迁入两个调用方，对照 Web 契约和评测语义。 |
 
-**事务实现调整**。注入提交异常时，当前 SQLAlchemy 的 `async_sessionmaker.begin()` 跳过会话退出，失败事件后仍记录到 1 个未关闭的业务会话。改用独立的会话与事务上下文，保留自动提交和回滚，复测未关闭数为 0。已同步修订[事务约定](PLAN.md#数据访问和事务)。
+## P3.5 主体交付与基线
 
-## P3.5 验证记录
-
-### 已有测试与静态检查
-
-- 按[第 7 节](PLAN.md#7-验收与验证)执行。修改前和收尾均通过 32 项后端定向非 Live 测试、10 条 Smoke 数据包校验和 Ruff。三个实施阶段各通过 12 项定向测试。仅适配已有测试及夹具，未新增用例。
-- 前端 Store 的 4 项测试与 `pnpm typecheck` 通过。OpenAPI 与 P3.5 快照逐字一致。编排层残留依赖和旧接口扫描无匹配，`git diff --check` 通过。
-- 集成测试覆盖上传及索引 Job、SSE 回放、服务层上传到 Fast 检索和删除的完整路径。
-
-### 隔离环境人工核对
-
-以下使用命令行、临时文件 SQLite、模拟组件或内存 Store，未访问生产工作区。
-
-| 场景 | 观察 |
+| 提交 | 交付与解决的问题 |
 | --- | --- |
-| 暂停竞争 | 完成先提交时回执为 COMPLETED。暂停先提交时回执为 PAUSE_REQUESTED，完成更新未命中，检查点确认 PAUSED。重复请求及混合状态返回实际值。 |
-| 缺项与回滚 | 通过 ASGI 路由核对删除、跨来源及重复 UID。D、A、B、C 按首次顺序返回，另一会话确认四项已请求暂停，跨来源 X 未变。空请求和全缺均为 200 空列表，来源不存在 404，11 个重复 UID 仍为 400。注入回读错误后四项均回滚。 |
-| 前端 | 现有 Vue 与 Pinia 配合模拟请求。单条和完整回执零刷新，部分和全缺各刷新一次，补回查到的条目、移除仍缺失的目标，保留无关条目。刷新失败保留成功回执并记录错误。暂停失败原样抛出，无预写。期间模拟 SSE 更新的完成及暂停状态未回退。 |
-| 内容与会话 | 跟踪业务 AsyncSession 的创建和关闭。阻塞文件读取、解析、末批嵌入时活跃数均为 0，另一会话可提交暂停。读取后暂停无缓存，恢复时重新读取。解析中暂停保存正文，恢复不再读取或解析。空正文、章节锚点与页边界回读正确。重复记录报错，非本地缺正文不读文件。 |
-| 网页 | 模拟页面新增、正文变化、同哈希完成及失败、三种忙碌状态和 304。304 仅更新抓取元数据，忙碌条目正文未变。注入正文写入错误及重复正文，条目哈希和完成状态均未被覆盖。 |
-| 终态 | 完成冲突读到 COMPLETED 或 PAUSED 只计跳过，晚到暂停只计暂停。哈希变化和完成未命中后重读 PROCESSING 均停止。未领取、失败更新零行及失败提交抛错均带 error_id 和空状态。单篇取消仅观察到进度事件。 |
-| 索引恢复 | 51 段分两批，末批暂停时进度停在 0.9，恢复后发布 1.0。另用 52 段模拟第二批向量部分写入，SQL 52 行、向量 51 条，P2 详情为 0。重试后两侧 52 个 ID 一致，详情 52 条。 |
-| Benchmark | 两个临时工作区并发执行实际 `prepare_corpus`，各自建立两份 Markdown 映射和清单，复用时嵌入调用数均保持 2。第三个工作区模拟嵌入失败，抛错且未生成清单。 |
+| `69eff463` | 实施前记录计划，并以此提交生成本地 `backend/.pytest_cache/p35-openapi.json`。历史快照不保证存在于新工作区。 |
+| `89de6b21` | 暂停改为更新后同事务回读，消除旧 ORM 状态推断窗口。Store 按 UID 校正回执，对缺项补查。 |
+| `25754b31` | 抽出 `IngestClaim`、`DocumentContentService`，本地按需解析并条件写入，网页复用正文编码。 |
+| `634d703a` | 领取、检查点与终态改为短事务，网页按原哈希和状态更新。同步切换 Web、Benchmark 与测试装配。注入提交错误后发现会话遗漏退出，业务层已改成独立的会话和事务上下文。 |
+| `1d6f98b4` | 清除旧预加载、批量暂停和无条件更新 CRUD，保留网页与删除所需操作。 |
 
-### 覆盖边界
+据 `1dd30669` 的交付记录，32 项后端定向非 Live 测试、4 项前端 Store 测试和 10 条 Smoke 数据包校验通过。`pnpm typecheck`、Ruff 和 `git diff --check` 通过。OpenAPI 与 `69eff463` 一致。以下为当时隔离环境中的人工对照，不代表自动化覆盖。
 
-未做全量回归、浏览器端真实网络与 SSE 竞态、外部抓取、真实模型或语料召回、持久化 Chroma 故障恢复和强杀实验。Smoke 仅校验数据包。保留六种状态及来源 Job 互斥，快照哈希不能识别相同内容的不同执行者。未引入崩溃接管或正文唯一约束，删除竞争仍待独立处理。
+- 暂停与完成分别先提交时，回执及终态与数据库一致。跨来源、全缺、重复 UID、回读回滚、局部刷新失败以及晚到回执未覆盖终态均已核对。
+- 阻塞读取、解析、末批嵌入时业务会话数为 0。已落库正文可跨暂停复用，读取后尚未解析则需重读。网页 304 仅更新元数据，重复正文或写入异常未覆盖旧内容。
+- 51 段末批暂停停在 0.9，恢复完成才到 1.0。52 段模拟向量部分写入时 SQL 52 行、向量 51 条、检索详情 0 条，重试后两侧 52 个 ID 一致。
+- 两个临时工作区分别执行 `prepare_corpus` 并复用清单，嵌入调用数未增加。另一个工作区模拟嵌入失败，未生成成功清单。
 
-## 已完成阶段与后续方向
+## 待办与复现证据
 
-| 阶段 | 状态与证据 |
-| --- | --- |
-| P1 配置与资源实例化 | PR #19 合入 `2e1f5dff`。[AppResources](../../backend/app/resources.py) 管理工作区资源，Web、评测和测试各自装配。 |
-| P2 抽离混合检索 | PR #20 合入 `d28beb24`。[HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与 Benchmark 复用。20 项定向测试通过，四条检索路径、过滤和 OpenAPI 已对照。 |
-| P3 抽离索引构建 | 已实施并经人工评审，尚未在本地合入主线。核心 `4d12e158`、业务与评测接入 `55969b1e`、清理 `a468dd67`、记录 `4725dd04`。32 项定向非 Live 测试、Smoke 10 条、Ruff 和 OpenAPI 对照通过。 |
-| P3.5 文档处理与业务事务 | 已实施，待评审。详见[验证记录](#p35-验证记录)。 |
-| P4 / P5 | 待设计。先组装 RAGRuntime，再统一 Web 与 Benchmark 接入。 |
+| 顺序 | 已观察到的问题 | 下一次验收重点 |
+| --- | --- | --- |
+| P3.5 · Bug 2 | `634d703a` 的注入实验中业务会话未关闭数从 1 降到 0。评审另用 SQLite 延迟外键触发提交异常，SQLAlchemy 2.0.49 下组合写法调用 `close` 0 次，分层写法 1 次，两者均观察到连接归还。尚无连接池泄漏证据。 | [三处剩余入口](PLAN.md#p35-评审收尾)逐条验证成功、事务体异常、提交失败与释放。 |
+| P3.5 · Bug 3 | `web_crawl.py` 反向引用 `indexing.content` 和 `indexing.lifecycle`。异常分散在模型与生命周期文件，无已证实的循环导入。 | 网页不再导入索引内部模块，编码兼容，领取冲突仍跳过，暂停和 404 语义保持。 |
+| P3.6 A · Bug 1 | 管理器内存复现中索引 A 时提交 B 或抓取均拿到 A，只有 A 执行。旧测试明确要求跨类型复用，前端还会按请求预写 processing。 | [同源任务冲突](PLAN.md#a-同源任务冲突)只复用等价请求，其余合格请求返回 409。检查端到端响应和前端状态。 |
+| P3.6 B · Bug 4 | 慢端消费首条后积压到 102，读取至 101 时 Job 已结束、订阅集合为空，下一次读取仍等待。从 101 重订可回放 102。 | [慢订阅者](PLAN.md#b-慢订阅者退出与恢复)在限定时间内退出，不丢队首、不阻塞快端，前端能恢复或校正。 |
+| P3.6 C · 删除竞争 | 源码审查发现检查与清理之间可被领取。过期网页还有另一条按 ID 删除路径。尚未用双会话验证修复。 | [删除与领取](PLAN.md#c-删除与领取竞争)先裁决操作权，再清理外部数据。`DELETING` 是提案，需核对兼容性。 |
 
-**P3 保留的验证结论**。隔离环境中已对照 50、51、2、1 段连续重建、空文档清理、终态竞争、批间暂停、向量部分写入失败后重试、取消等待与评测清单。未验证真实模型召回、持久化 Chroma 崩溃恢复或进程强杀。强制退出可能留下 `PROCESSING` 或 `PAUSE_REQUESTED`，本阶段不自动接管。
+管理器实验未覆盖真实 HTTP 竞争与浏览器断流。未做全量回归、真实模型召回、外部抓取、持久化 Chroma 故障恢复或进程强杀。Smoke 仅检查数据包。[后续事项](PLAN.md#保留的后续事项)保留租约、正文唯一性与检索边界问题。
 
-旧版方案与详细验证证据可在仓库根目录按需读取。
+## 本次交接复核
+
+在 `1dd30669` 和原有 304 注释改动上，按[计划中的定向命令](PLAN.md#验证与交付)复核当前基线。
+
+- 后端两组非 Live 测试分别通过 19 项、5 项。两组均含 `test_api.py`，数量有重叠。`test_rag_jobs.py` 仍断言不同类型复用，当前通过不能证明 Bug 1 已修复。
+- 前端 `pnpm test:run` 启动时获取 npm 注册表信息失败。用已安装的 `node node_modules/vitest/vitest.mjs run` 加同一组文件直接执行，4 个文件共 12 项通过。`source-store.test.ts` 仍断言按请求预写 processing。
+- 本次未改业务代码，未重新生成 OpenAPI、执行全量回归或演练尚未实施的修复。已检查两份文档中的文件链接、章节锚点、测试路径和历史提交引用。
+
+## 历史资料与更新方式
+
+PLAN.md 记录设计与理由，PROGRESS.md 记录交付与证据。每项完成后更新分支、基线、实际行为、验证命令与结果、未覆盖项和下一步。设计变化同步记录原因。需要查原始细节时在仓库根目录执行以下命令。
 
 ```powershell
 git show 4725dd04:docs/development/PLAN.md
 git show 4725dd04:docs/development/PROGRESS.md
+git show 1dd30669:docs/development/PLAN.md
+git show 1dd30669:docs/development/PROGRESS.md
 ```
