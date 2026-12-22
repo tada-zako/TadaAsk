@@ -1,21 +1,32 @@
 # TadaAsk 后端架构升级进度
 
-**P3.5 主体已实施并经过人工评审，两项收尾待做。P3.6 已规划，尚未实施。P4、P5 未开始。** 本次交接只更新文档，历史交付与本次基线复核分开记录。
+**P3.5 主体已完成人工评审，评审收尾 Bug 2、3 已实施并完成离线验证。P3.6 已规划，尚未实施。P4、P5 未开始。**
 
 ## 下一会话从这里开始
 
-读 [AGENTS.md](../../AGENTS.md)、适用的本地规则、[目标与边界](PLAN.md#目标与范围) 和 [P3.5 评审收尾](PLAN.md#p35-评审收尾)。在仓库根目录先核对分支、未提交改动和历史，避免用缺少 P3 的主线覆盖当前实现。
+1. 阅读 [AGENTS.md](../../AGENTS.md)、适用的本地规则和 [PLAN.md](PLAN.md)。核对 `git status -sb --untracked-files=all` 和 `git log -8 --oneline --decorate`，确认起点包含 P3.5 收尾。
+2. 当前分支为 `codex/refactor-ingest-lifecycle`。用 `git diff 63e828b6 7295c2c2 -- backend` 评审本次两项代码改动。未合并或推送。
+3. 后续按[独立修复计划](PLAN.md#p36-缺陷修复)另行开展 P3.6。建议 A、B 用 `codex/fix-rag-jobs` 分步验证，C 用 `codex/fix-source-item-deletion` 单独评审。C 的公开枚举变更仍待确认。P4 设计另开会话。
 
-```powershell
-git status -sb --untracked-files=all
-git log -8 --oneline --decorate
-git diff HEAD -- backend/app/services/sources/web_crawl.py
-git diff --stat 69eff463 1d6f98b4 -- backend frontend
-```
+## P3.5 评审收尾结果
 
-1. 规划基线为 `codex/refactor-ingest-lifecycle@1dd30669`，从 `codex/refactor-rag-indexing@4725dd04` 创建。当时本地 `main` 与本地记录的 `origin/main` 均在 `d28beb24`。这是本地快照，合并情况以后续 Git 核查为准。交接前 `web_crawl.py` 已有 304 注释改动，保留用户工作区和未提交文档。
-2. 沿用包含 P3.5 的工作分支，在 `backend/` 按[验证与交付](PLAN.md#验证与交付)记录 OpenAPI 与定向测试基线。先修改 `get_db` 及 `SQLiteIndexStore` 两个写方法，验证提交异常清理，再处理编解码、网页策略和异常归属。完成后独立记录回归结果。
-3. 从包含上述收尾的基线开展 [P3.6](PLAN.md#p36-缺陷修复)。建议 A、B 用 `codex/fix-rag-jobs` 分步验证，C 用 `codex/fix-source-item-deletion` 单独评审。先解决 A、B。C 要在清理前取得删除权，公开枚举变更仍待确认。P4 设计另开会话，不在修复中改装配入口。
+| 提交 | 修改 |
+| --- | --- |
+| `63e828b6` | 在 `1dd30669` 基础上先提交计划与进度文档。保存本地基线 `backend/.pytest_cache/openapi-63e828b6.json`，19 项定向非 Live 测试和 Ruff 通过。 |
+| `6865b142` | [get_db](../../backend/app/api/deps.py) 和 [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 的删除、插入操作分开管理会话与事务，保留原提交范围。 |
+| `7295c2c2` | 提取[共享编解码](../../backend/app/services/document_codec.py)，网页状态集合移回 [Web Crawl](../../backend/app/services/sources/web_crawl.py)，保留用户修改的 304 注释。[业务异常](../../backend/app/core/exceptions.py) 统一收纳 `IngestClaimConflictError` 与 `IngestSourceMissing`。 |
+
+### 自动检查
+
+两个代码阶段均执行[验证与交付](PLAN.md#验证与交付)的第一组测试和索引补充检查。每阶段 19 项后端定向测试、10 项解析与 Benchmark 测试通过，Smoke 数据包 10 条通过。仅格式化本次改动的 Python 文件，`ruff check app tests`、OpenAPI 逐字对照与 `git diff --check` 通过。旧组合写法及旧异常、网页对索引内部模块的两项扫描均无匹配。未新增测试用例。
+
+### 隔离环境人工核对
+
+- 使用临时 SQLite 并确认外键开启。三处入口分别执行正常提交、事务体抛错、延迟外键触发提交失败，共 9 组。每组观察到会话关闭 1 次、连接借出和归还各 1 次。新会话只看到成功写入的变化，失败路径分别向上传播 RuntimeError 和 IntegrityError。另经 DocumentIndexer 触发片段提交失败，仅产生切分与准备进度，向量添加调用为 0。没有证据表明旧写法必然泄漏连接。
+- 空正文、带章节锚点及页边界的正文经 JSON 往返一致。模拟网页新增、刷新与 304，核对 304 更新抓取元数据并保留完成状态和正文。PROCESSING、PAUSE_REQUESTED、PAUSED 均跳过正文更新。正文写入异常后回读原哈希、状态和内容不变。
+- 模拟哈希变化、状态被改为 COMPLETED、完成更新未命中后重读 PROCESSING，均返回 ITEM_SKIPPED，未调用 fail。请求暂停正常得到 ITEM_PAUSED。领取后条目消失得到带 error_id 的 ITEM_FAILED，状态为空。ASGI 路由中来源原本不存在或校验后被删除均返回 404。
+
+本轮未涉及前端或 API 结构变更，未运行前端、全量或 Live 测试。未访问外部网页、真实模型或持久化 Chroma。以下 P3.6 复现证据仍为历史记录，本轮没有实施或验收这些修复。
 
 ## 重构目标与当前位置
 
@@ -26,7 +37,7 @@ git diff --stat 69eff463 1d6f98b4 -- backend frontend
 | P1 配置与资源 | PR #19 合入 `2e1f5dff`。[open_resources](../../backend/app/resources.py) 管理数据库、文件与向量存储。入口选择配置，退出时按逆序释放已登记的资源。 |
 | P2 混合检索 | PR #20 合入 `d28beb24`。[HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测复用。20 项定向非 Live 测试通过，四条执行路径的顺序、分数和扩展次数一致，已对照空范围、越界过滤、调试隔离、模型预算与 OpenAPI。 |
 | P3 索引构建 | 已实施并经人工评审。`4d12e158` 抽出 [DocumentIndexer](../../backend/app/rag/indexing/indexer.py)，`55969b1e` 接入 Service 与评测，`a468dd67` 清理旧路径，`4725dd04` 记录结果。32 项定向非 Live 测试、Smoke 10 条、Ruff 和 OpenAPI 对照通过。 |
-| P3.5 业务事务 | [主体交付与基线](#p35-主体交付与基线)已记录，评审后的 Bug 2、3 仍待实施。 |
+| P3.5 业务事务 | [主体交付与基线](#p35-主体交付与基线)已记录，[评审收尾](#p35-评审收尾结果)两项已完成。 |
 | P3.6 独立修复 | [待办与复现证据](#待办与复现证据)涵盖请求冲突、SSE 退出及删除竞争。 |
 | P4 / P5 | [Web](../../backend/app/main.py) 与 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍重复装配，评测建库仍用 Service。先确定 `app/rag/` 内 `RAGRuntime` 的最小接口与资源所有权，再迁入两个调用方，对照 Web 契约和评测语义。 |
 
@@ -51,15 +62,13 @@ git diff --stat 69eff463 1d6f98b4 -- backend frontend
 
 | 顺序 | 已观察到的问题 | 下一次验收重点 |
 | --- | --- | --- |
-| P3.5 · Bug 2 | `634d703a` 的注入实验中业务会话未关闭数从 1 降到 0。评审另用 SQLite 延迟外键触发提交异常，SQLAlchemy 2.0.49 下组合写法调用 `close` 0 次，分层写法 1 次，两者均观察到连接归还。尚无连接池泄漏证据。 | [三处剩余入口](PLAN.md#p35-评审收尾)逐条验证成功、事务体异常、提交失败与释放。 |
-| P3.5 · Bug 3 | `web_crawl.py` 反向引用 `indexing.content` 和 `indexing.lifecycle`。异常分散在模型与生命周期文件，无已证实的循环导入。 | 网页不再导入索引内部模块，编码兼容，领取冲突仍跳过，暂停和 404 语义保持。 |
 | P3.6 A · Bug 1 | 管理器内存复现中索引 A 时提交 B 或抓取均拿到 A，只有 A 执行。旧测试明确要求跨类型复用，前端还会按请求预写 processing。 | [同源任务冲突](PLAN.md#a-同源任务冲突)只复用等价请求，其余合格请求返回 409。检查端到端响应和前端状态。 |
 | P3.6 B · Bug 4 | 慢端消费首条后积压到 102，读取至 101 时 Job 已结束、订阅集合为空，下一次读取仍等待。从 101 重订可回放 102。 | [慢订阅者](PLAN.md#b-慢订阅者退出与恢复)在限定时间内退出，不丢队首、不阻塞快端，前端能恢复或校正。 |
 | P3.6 C · 删除竞争 | 源码审查发现检查与清理之间可被领取。过期网页还有另一条按 ID 删除路径。尚未用双会话验证修复。 | [删除与领取](PLAN.md#c-删除与领取竞争)先裁决操作权，再清理外部数据。`DELETING` 是提案，需核对兼容性。 |
 
 管理器实验未覆盖真实 HTTP 竞争与浏览器断流。未做全量回归、真实模型召回、外部抓取、持久化 Chroma 故障恢复或进程强杀。Smoke 仅检查数据包。[后续事项](PLAN.md#保留的后续事项)保留租约、正文唯一性与检索边界问题。
 
-## 本次交接复核
+## 收尾前的历史交接复核
 
 在 `1dd30669` 和原有 304 注释改动上，按[计划中的定向命令](PLAN.md#验证与交付)复核当前基线。
 
