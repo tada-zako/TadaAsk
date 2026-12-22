@@ -5,21 +5,19 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.constants import SourceItemProcessStatus as Status
-from app.core.exceptions import DocumentPausedException
+from app.core.exceptions import (
+    DocumentPausedException,
+    IngestClaimConflictError,
+    IngestSourceMissing,
+)
 from app.crud import SourceCRUD
 from app.rag.indexing import IndexTarget
 
-from .models import IngestClaim, IngestStateChanged
+from .models import IngestClaim
 
 
 CLAIMABLE_STATUSES = (Status.PENDING, Status.PAUSED, Status.FAILED)
 ACTIVE_STATUSES = (Status.PROCESSING, Status.PAUSE_REQUESTED)
-INDEX_BUSY_STATUSES = (*ACTIVE_STATUSES, Status.PAUSED)
-CRAWL_REFRESH_STATUSES = (Status.PENDING, Status.FAILED, Status.COMPLETED)
-
-
-class IngestSourceMissing(LookupError):
-    """来源在请求校验后被删除"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -111,7 +109,7 @@ class SourceItemLifecycle:
                 raise LookupError(f"Source item {claim.source_item_uid} not found")
             status, item_hash = state
             if item_hash != claim.item_hash or status not in ACTIVE_STATUSES:
-                raise IngestStateChanged(status)
+                raise IngestClaimConflictError(status)
             if status == Status.PROCESSING:
                 return
             # 确认暂停未命中时重新读取，不能沿用旧状态
@@ -133,7 +131,7 @@ class SourceItemLifecycle:
         ):
             # 先确认晚到的暂停，即使重读又见处理中也不重复发布
             await self.checkpoint(claim)
-            raise IngestStateChanged(Status.PROCESSING)
+            raise IngestClaimConflictError(Status.PROCESSING)
 
     async def fail(self, claim: IngestClaim) -> bool:
         return await self._transition(

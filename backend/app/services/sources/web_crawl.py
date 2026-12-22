@@ -17,8 +17,7 @@ from app.ingestion.crawler import (
 )
 from app.db.models import Source
 from app.db.schemas import WebCrawlConfig, SourceItemInternal
-from app.services.indexing.content import encode_document
-from app.services.indexing.lifecycle import CRAWL_REFRESH_STATUSES, INDEX_BUSY_STATUSES
+from app.services.document_codec import encode_document
 from app.crud import SourceCRUD
 from app.rag import VectorDatabase
 from app.api.schemas import RAGSyncCounters, RAGSyncEvent
@@ -33,6 +32,18 @@ from app.core.constants import (
 
 # ingest runner 并发控制
 WEB_CRAWL_INDEX_MAX_CONCURRENCY = 5
+
+# 网页刷新与过期清理均保留处理中和已暂停的条目
+INDEX_BUSY_STATUSES = (
+    SourceItemProcessStatus.PROCESSING,
+    SourceItemProcessStatus.PAUSE_REQUESTED,
+    SourceItemProcessStatus.PAUSED,
+)
+CRAWL_REFRESH_STATUSES = (
+    SourceItemProcessStatus.PENDING,
+    SourceItemProcessStatus.FAILED,
+    SourceItemProcessStatus.COMPLETED,
+)
 
 
 @dataclass
@@ -381,7 +392,8 @@ class WebCrawlSyncService:
         )
 
         if isinstance(result, FetchedPage):
-            # 304 只更新抓取元数据，不回写此前读到的状态
+            # 304 时只更新 metadata_json，不触碰/覆盖 status 字段
+            # 这里直接修改 ORM 对象，会触发 update 操作
             if existing_item is not None and result.not_modified:
                 existing_item.metadata_json = {
                     **(existing_item.metadata_json or {}),

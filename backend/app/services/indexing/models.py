@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from app.core.constants import SourceItemProcessStatus as Status, SourceType
+from app.core.constants import SourceType
 from app.rag.indexing import IndexTarget
 
 
@@ -13,9 +13,3 @@ class IngestClaim:
     title: str
     storage_key: str | None
     item_hash: str
-
-
-class IngestStateChanged(Exception):
-    def __init__(self, status: Status) -> None:
-        self.status = status
-        super().__init__(status.value)

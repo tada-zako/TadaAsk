@@ -14,11 +14,11 @@ from app.core.constants import (
     IngestStage,
     RAGSyncEventType,
 )
-from app.core.exceptions import DocumentPausedException
+from app.core.exceptions import DocumentPausedException, IngestClaimConflictError
 
 from .content import DocumentContentService
 from .lifecycle import SourceItemLifecycle
-from .models import IngestClaim, IngestStateChanged
+from .models import IngestClaim
 
 
 # 最大并发量
@@ -266,7 +266,7 @@ class SourceItemIndexingService:
                 ingest_stage=IngestStage.PAUSED,
                 message="Document ingest paused",
             )
-        except IngestStateChanged as conflict:
+        except IngestClaimConflictError as conflict:
             yield _skipped_event(source_uid, source_item_uid, conflict.status)
         except asyncio.CancelledError:
             raise

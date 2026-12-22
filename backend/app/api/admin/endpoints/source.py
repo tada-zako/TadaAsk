@@ -32,7 +32,6 @@ from ...schemas import (
     RAGJobRead,
     ActiveRAGJobsResponse,
 )
-from app.services.indexing.lifecycle import IngestSourceMissing
 from app.db.models import Source, SourceItem
 from app.db.schemas import (
     SourceCreate,
@@ -49,6 +48,7 @@ from app.core.constants import (
     RAGJobType,
 )
 from app.core.exceptions import (
+    IngestSourceMissing,
     SourceCreateStorageError,
     SourceCreateValidationError,
     SourceCreateConflictError,

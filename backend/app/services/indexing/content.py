@@ -1,46 +1,19 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.constants import SourceType
 from app.crud import SourceCRUD
-from app.db.schemas import DocumentContentInternal
-from app.ingestion import ParsedDocument, ParsedSection
+from app.ingestion import ParsedDocument
 from app.ingestion.parser import FileParserFactory
+from app.services.document_codec import decode_document, encode_document
 from app.storage import FileStorage
 
 from .lifecycle import ACTIVE_STATUSES
 from .models import IngestClaim
-
-
-def encode_document(document: ParsedDocument) -> DocumentContentInternal:
-    return DocumentContentInternal(
-        content=document.text,
-        metadata_json={
-            "sections": [asdict(section) for section in document.sections or []],
-            "page_boundaries": document.page_boundaries or [],
-        },
-    )
-
-
-def decode_document(
-    data: DocumentContentInternal, *, title: str, source_type: SourceType
-) -> ParsedDocument:
-    metadata = data.metadata_json or {}
-    return ParsedDocument(
-        text=data.content,
-        title=title,
-        source_type=source_type,
-        sections=[ParsedSection(**s) for s in metadata.get("sections") or []] or None,
-        page_boundaries=[
-            (int(start), int(end))
-            for start, end in metadata.get("page_boundaries") or []
-        ]
-        or None,
-    )
 
 
 @dataclass(frozen=True, kw_only=True)
