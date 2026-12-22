@@ -64,7 +64,7 @@ def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
 async def get_db(
     factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
 ) -> AsyncIterator[AsyncSession]:
-    async with factory.begin() as session:
+    async with factory() as session, session.begin():
         yield session
 
 

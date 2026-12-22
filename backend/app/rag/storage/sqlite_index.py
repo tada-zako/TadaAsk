@@ -35,7 +35,7 @@ class SQLiteIndexStore:
             return list(await session.scalars(stmt))
 
     async def delete_chunks(self, *, source_item_id: int) -> None:
-        async with self.session_factory.begin() as session:
+        async with self.session_factory() as session, session.begin():
             await session.execute(
                 delete(DocumentChunk).where(
                     DocumentChunk.source_item_id == source_item_id
@@ -51,5 +51,5 @@ class SQLiteIndexStore:
         if not chunks:
             return
         rows = [_chunk_values(source_item_id, chunk) for chunk in chunks]
-        async with self.session_factory.begin() as session:
+        async with self.session_factory() as session, session.begin():
             await session.execute(insert(DocumentChunk), rows)
