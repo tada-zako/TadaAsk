@@ -60,6 +60,8 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     return {
       uid: options.sourceUid.value,
       controller: new AbortController(),
+      polling: new Set<string>(),
+      timer: undefined as ReturnType<typeof setTimeout> | undefined,
       refreshing: false,
       pending: false,
     };
@@ -189,6 +191,7 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
       current.pending = true;
       return;
     }
+    clearTimeout(current.timer);
     current.refreshing = true;
     if (!source.value) sourceStore.isLoading = true;
     try {
@@ -231,7 +234,12 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
       } while (current.pending && !signal.aborted);
     } finally {
       current.refreshing = false;
-      if (!signal.aborted) sourceStore.isLoading = false;
+      if (!signal.aborted) {
+        sourceStore.isLoading = false;
+        if (!refreshError.value && current.polling.size) {
+          current.timer = setTimeout(() => void refresh(current), 5000);
+        }
+      }
     }
   }
 
@@ -255,6 +263,7 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
       scheduleHideSyncPanel(page.uid);
       crawlUid = undefined;
     }
+    for (const id of page.polling) if (!live.has(id)) page.polling.delete(id);
     jobs.forEach(connectJob);
   }
 
@@ -346,6 +355,8 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
    */
   function clearSourceRuntimeState(sourceUid = options.sourceUid.value): void {
     page.controller.abort();
+    clearTimeout(page.timer);
+    page.polling.clear();
     sourceStore.isLoading = false;
     notice.value = refreshError.value = "";
     for (const c of controllersByJobUid.values()) c.abort();
@@ -364,7 +375,8 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   }
 
   function connectJob(job: SourceJobViewModel) {
-    if (controllersByJobUid.has(job.jobUid)) return;
+    if (page.polling.has(job.jobUid) || controllersByJobUid.has(job.jobUid))
+      return;
     if (job.jobType === "web_crawl_sync" && crawlUid !== job.jobUid) {
       crawlUid = job.jobUid;
       deleteRefKey(syncProgressBySourceUid, job.sourceUid);
@@ -396,7 +408,10 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     } finally {
       if (controllersByJobUid.get(job.jobUid) === controller)
         controllersByJobUid.delete(job.jobUid);
-      if (!signal.aborted) await refresh(current);
+      if (!signal.aborted) {
+        current.polling.add(job.jobUid);
+        await refresh(current);
+      }
     }
   }
 
@@ -513,10 +528,6 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     clearSyncHideTimer(job.sourceUid);
     setRefKey(syncJobTypeBySourceUid, job.sourceUid, job.jobType);
     setRefKey(syncVisibleBySourceUid, job.sourceUid, true);
-
-    if (syncProgressBySourceUid.value[job.sourceUid] === undefined) {
-      setSyncProgress(job.sourceUid, 0);
-    }
 
     if (!syncMessageBySourceUid.value[job.sourceUid]) {
       setRefKey(

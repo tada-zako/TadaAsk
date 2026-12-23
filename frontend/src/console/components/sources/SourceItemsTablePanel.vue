@@ -398,15 +398,19 @@ function rowProcessAction(row: SourceItemRow): string {
 
             <TableCell>
               <!-- indexing 进度条 -->
-              <div v-if="row.showProgress" class="flex w-40 items-center gap-2">
+              <div
+                v-if="row.progress !== null"
+                class="flex w-40 items-center gap-2"
+              >
                 <Progress
                   class="h-1.5 bg-(--surface-panel-soft)"
-                  :model-value="row.progress ?? 0"
+                  :model-value="row.progress"
                 />
                 <span class="w-8 text-right text-[11px] text-(--text-faint)">
-                  {{ row.progress ?? 0 }}%
+                  {{ row.progress }}%
                 </span>
               </div>
+              <span v-else-if="row.showProgress">{{ row.statusLabel }}</span>
               <span
                 v-else-if="row.status === 'completed'"
                 class="text-xs text-emerald-200"
