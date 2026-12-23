@@ -32,7 +32,7 @@ export function sourceVisibilityLabel(
 
 export function sourceItemStatusLabel(status: SourceItemProcessStatus): string {
   const labels: Record<SourceItemProcessStatus, string> = {
-    deleting: t("sources.service.itemStatus.deleting"),
+    deleting: t("sources.service.deletion.incomplete"),
     completed: t("sources.service.itemStatus.completed"),
     failed: t("sources.service.itemStatus.failed"),
     pause_requested: t("sources.service.itemStatus.pause_requested"),

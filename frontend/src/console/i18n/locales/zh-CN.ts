@@ -814,7 +814,7 @@ export const zhCN: typeof en = {
       confirmRenameAria: "确认重命名数据源条目",
       deleteTitle: "删除所选条目？",
       deleteDescription:
-        "这会删除数据源条目，并在后端支持时清理关联的文件及向量数据。",
+        "这将停止所选条目的索引，删除条目并清理关联文件和索引数据。",
     },
     settings: {
       openAria: "打开 {name} 的数据源设置",
@@ -868,6 +868,16 @@ export const zhCN: typeof en = {
         paused: "已暂停",
         pending: "待处理",
         processing: "处理中",
+      },
+      deletion: {
+        failed: "删除失败，{reason}",
+        feedback: "条目「{title}」{reason}",
+        busy: "正在删除，请刷新状态。",
+        missing: "未找到，请刷新列表。",
+        unknown: "的删除结果未确认，请刷新状态。",
+        unconfirmed: "删除结果未确认",
+        incomplete: "删除未完成",
+        dismiss: "关闭",
       },
       retryDelete: "重试删除",
       itemStatus: {

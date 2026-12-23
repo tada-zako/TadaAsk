@@ -98,9 +98,13 @@ const entityLabel = computed(() =>
     : t("sources.itemsTable.files"),
 );
 const selectedUidSet = computed(() => new Set(props.selectedItemUids));
-const rowUidSet = computed(() => new Set(props.rows.map((row) => row.uid)));
+const selectableRows = computed(() =>
+  props.rows.filter(
+    (row) => row.canDelete || row.canIndex || row.canPause || row.canResume,
+  ),
+);
 const selectedRows = computed(() =>
-  props.rows.filter((row) => selectedUidSet.value.has(row.uid)),
+  selectableRows.value.filter((row) => selectedUidSet.value.has(row.uid)),
 );
 const selectedLabel = computed(() =>
   t("sources.itemsTable.selected", {
@@ -114,7 +118,7 @@ const headerChecked = computed<CheckboxValue>(() => {
     return false;
   }
 
-  if (selectedRows.value.length === props.rows.length) {
+  if (selectedRows.value.length === selectableRows.value.length) {
     return true;
   }
 
@@ -133,12 +137,12 @@ function toggleAll(value: CheckboxValue): void {
   const next = new Set(props.selectedItemUids);
 
   if (normalizeChecked(value)) {
-    for (const row of props.rows) {
+    for (const row of selectableRows.value) {
       next.add(row.uid);
     }
   } else {
-    for (const rowUid of rowUidSet.value) {
-      next.delete(rowUid);
+    for (const row of props.rows) {
+      next.delete(row.uid);
     }
   }
 
@@ -337,7 +341,7 @@ function rowProcessAction(row: SourceItemRow): string {
                   })
                 "
                 class="mx-auto"
-                :disabled="isLoading || rows.length === 0"
+                :disabled="isLoading || !selectableRows.length"
                 @update:model-value="handleToggleAll"
               />
             </TableHead>
@@ -376,6 +380,7 @@ function rowProcessAction(row: SourceItemRow): string {
           <TableRow v-for="row in rows" v-else :key="row.uid">
             <TableCell class="text-center">
               <Checkbox
+                :disabled="row.status === 'deleting' && !row.canDelete"
                 :model-value="selectedUidSet.has(row.uid)"
                 :aria-label="
                   t('sources.itemsTable.selectRowAria', { title: row.title })
@@ -412,8 +417,9 @@ function rowProcessAction(row: SourceItemRow): string {
 
             <TableCell>
               <!-- indexing 进度条 -->
+              <span v-if="row.status === 'deleting'">—</span>
               <div
-                v-if="row.progress !== null"
+                v-else-if="row.progress !== null"
                 class="flex w-40 items-center gap-2"
               >
                 <Progress

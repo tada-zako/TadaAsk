@@ -94,7 +94,7 @@ describe("console source services", () => {
       showProgress: true,
       canPause: true,
       canRename: false,
-      canDelete: false,
+      canDelete: true,
       canDownload: true,
     });
     expect(paused).toMatchObject({

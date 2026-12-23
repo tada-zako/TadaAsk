@@ -1,4 +1,4 @@
-import { computed, ref, type ComputedRef } from "vue";
+import { computed, ref, watch, type ComputedRef } from "vue";
 
 import { translate as t } from "@/console/i18n";
 import { getErrorMessage } from "@/console/lib/api-result";
@@ -100,6 +100,36 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   const rawItems = computed(() =>
     sourceStore.getSourceItems(options.sourceUid.value),
   );
+  const deletions = computed(() =>
+    Object.entries(sourceStore.deletionByItemUid).filter(
+      ([, entry]) => entry.sourceUid === options.sourceUid.value,
+    ),
+  );
+  const deletionErrors = computed(() =>
+    deletions.value.filter(([, entry]) => entry.error),
+  );
+
+  // 观察当前来源的回执，切页后仍由 Store 继续执行已确认的请求
+  watch(
+    () =>
+      deletions.value
+        .filter(([, entry]) => entry.phase === "pending")
+        .map(([uid]) => uid),
+    (pending, previous) => {
+      if (
+        page.controller.signal.aborted ||
+        page.uid !== options.sourceUid.value
+      )
+        return;
+      for (const uid of previous) {
+        if (pending.includes(uid)) continue;
+        if (page.refreshing) page.pending = true;
+        if (sourceStore.deletionByItemUid[uid]) void refresh(page);
+      }
+    },
+    { flush: "sync" },
+  );
+
   const rows = computed(() => {
     const currentSource = source.value;
 
@@ -113,6 +143,28 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
         currentSource.sourceType,
         progressByItemUid.value[item.uid]?.progress ?? null,
       );
+      if (sourceStore.isDeleting(item.uid)) {
+        const uncertain =
+          sourceStore.deletionByItemUid[item.uid].phase === "unknown";
+        return {
+          ...row,
+          status: "deleting" as const,
+          statusLabel: t(
+            uncertain
+              ? "sources.service.deletion.unconfirmed"
+              : "sources.service.itemStatus.deleting",
+          ),
+          statusTone: "warning" as const,
+          progress: null,
+          showProgress: false,
+          canIndex: false,
+          canPause: false,
+          canResume: false,
+          canRename: false,
+          canDelete: false,
+          canDownload: false,
+        };
+      }
       return syncJob.value
         ? { ...row, canIndex: false, canResume: false }
         : row;
@@ -221,9 +273,15 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
               return currentItem ? [currentItem] : [];
             },
           );
-          const changed = [...latest.values()].filter(
-            (item) => before.get(item.uid) !== item,
-          );
+          // 前 100 条可能截断，缺席不能代替删除回执
+          const changed = [...latest.values()].filter((item) => {
+            const phase = sourceStore.deletionByItemUid[item.uid]?.phase;
+            if (phase === "missing") return false;
+            if (phase === "pending" || phase === "failed") return true;
+            if (phase === "unknown" || phase === "busy")
+              return workspace.sourceItemRows.length >= 100;
+            return before.get(item.uid) !== item;
+          });
           if (previousSource === source.value)
             sourceStore.upsertSource(workspace.source);
           sourceStore.setSourceItems(uid, [...changed, ...items]);
@@ -328,19 +386,11 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   }
 
   async function deleteItems(itemUids: string[]): Promise<void> {
-    const current = page;
-    for (const itemUid of itemUids) {
-      try {
-        await sourceStore.deleteItem(current.uid, itemUid);
-      } catch {
-        await refresh(current);
-        return;
-      }
-      if (current.controller.signal.aborted) return;
-      clearItemProgress(itemUid);
-    }
-
-    selectedItemUids.value = [];
+    for (const uid of itemUids) clearItemProgress(uid);
+    selectedItemUids.value = selectedItemUids.value.filter(
+      (uid) => !itemUids.includes(uid),
+    );
+    await sourceStore.deleteItems(page.uid, itemUids);
   }
 
   async function downloadItem(itemUid: string): Promise<void> {
@@ -448,7 +498,13 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
       if (
         event.event === "sync_complete" &&
         job.sourceItemUids.length > 0 &&
-        event.counters?.skipped === job.sourceItemUids.length
+        event.counters?.skipped === job.sourceItemUids.length &&
+        rawItems.value.some(
+          (item) =>
+            job.sourceItemUids.includes(item.uid) &&
+            item.status !== "deleting" &&
+            !sourceStore.isDeleting(item.uid),
+        )
       )
         notice.value = t("sources.service.jobs.skipped");
       if (event.error)
@@ -494,6 +550,8 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     }
 
     const status = rawItems.value.find((item) => item.uid === itemUid)?.status;
+    if (itemUid && (sourceStore.isDeleting(itemUid) || (!crawl && !status)))
+      return;
     if (status === "deleting" && event.event !== "item_deleted") return;
     if (!(status === "pause_requested" && itemStatus === "processing")) {
       if (event.sourceItem)
@@ -616,6 +674,7 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
 
   return {
     activeJobs,
+    deletionErrors,
     ingestCount,
     notice,
     refreshError,
