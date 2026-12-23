@@ -1,31 +1,36 @@
 # TadaAsk 后端架构升级进度
 
-**本次核对 `codex/fix-source-item-deletion@0d520b46` 及工作区。** P3.6 A、B、C 首版已在本地提交，待评审。新增的 [P3.6 收尾计划](PLAN.md#p36-收尾计划)尚未实施。P4、P5 未开始。
+**P3.6 收尾已在 `codex/fix-source-item-deletion` 本地完成，待评审。** 起点 `0d520b46`，未推送或合并。P4、P5 未开始。
 
 ## 下一会话从这里开始
 
-1. 阅读 [AGENTS.md](../../AGENTS.md) 和 [PLAN.md](PLAN.md)，执行 `git status -sb --untracked-files=all` 及 `git diff -- backend/app/services/sources/deletion.py`。本次核对时用户已手动修正两个事务上下文，尚未提交。保留这两处修改。
-2. 按 [收尾计划](PLAN.md#p36-收尾计划)精简删除服务、支持手动删除索引中条目、接入逐项失败反馈。执行[收尾验收](PLAN.md#收尾验收)和[定向检查](PLAN.md#验证与交付)。首版验收结果不能替代这次验证。
+1. 先读 [AGENTS.md](../../AGENTS.md) 和 [PLAN.md](PLAN.md)，核对 `git status -sb --untracked-files=all` 和最近提交。PLAN 保留实施前的方案，以本页[收尾交付](#p36-收尾交付)为准。
+2. 优先评审 `0d520b46..048b5ee7`。重点检查删除等待、失败恢复与前端逐条反馈。通过后再设计 P4 的资源所有权及最小接口。
 3. 评审范围为 `main..codex/fix-rag-jobs`（A、B）和 `codex/fix-rag-jobs..codex/fix-source-item-deletion`（C）。前后端同步升级。回退前停止新删除，用新版按原 UID 处理遗留条目，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。整源竞争和跨域显式续接仍[独立评估](PLAN.md#独立评估不随-p36-实施)。评审后再设计 P4。
 
 ## P3.6 收尾交付
 
-- 收尾一以 `0d520b46` 为代码基线，`a1a5d33c` 先提交用户修正的两处会话上下文和收尾文档。提取共享 wait_for_storage，简化删除错误处理，单独挂载 DELETE 并用短会话鉴权。禁用请求级 get_db 的隔离 HTTP 实验得到 200，未认证 401，跨来源和再次删除均 404。重复取消仍等线程退出并传播取消。
+- 收尾一（`99e1abbd`）以 `0d520b46` 为代码基线，`a1a5d33c` 先提交用户修正的两处会话上下文和收尾文档。提取共享 wait_for_storage，简化删除错误处理，单独挂载 DELETE 并用短会话鉴权。禁用请求级 get_db 的隔离 HTTP 实验得到 200，未认证 401，跨来源和再次删除均 404。重复取消仍等线程退出并传播取消。
 - 按 [验证与交付](PLAN.md#验证与交付) 跑第三组加 test_rag_jobs.py，22 passed。test_ingestion.py 和 benchmarks/tests 共 10 passed，benchmarks.rag validate 校验 10 条。Ruff 通过。排序 OpenAPI 与基线仅 DELETE 409 描述不同，端口 8000 运行 pnpm update-api 的生成差异相同。
-
-- 收尾二从 `99e1abbd` 开始。手动提交 DELETING 后仅等待本条 worker，重新读清单后清理。自动候选仅允许空闲项，不调用等待回调。再次执行上述 22+10 项、数据包校验和 Ruff，均通过。OpenAPI 与收尾一相同。
+- 收尾二（`b602b551`）。手动提交 DELETING 后仅等待本条 worker，重新读清单后清理。自动候选仅允许空闲项，不调用等待回调。再次执行上述 22+10 项、数据包校验和 Ruff，均通过。OpenAPI 与收尾一相同。
 - 临时 SQLite 开启外键、FTS，使用 HTTP、模拟存储与事件控制。分别阻塞解析、末批嵌入和向量写入，删除时另一条目正常完成，等待中连接借出为 0，重复删除 409，放行后每批完成 1、跳过 1。原行、正文、片段、向量、文件清除，FTS 完整性通过。多批时只写首批，数字 ID 复用后新条目可索引。覆盖暂停请求、完成先提交、遗留处理中无 worker、等名额时先删行及等待取消后重试。自动清理跳过处理中条目，成功和跳过均未等待。
 - 实际延迟外键错误下，首次提交失败关闭 1 个会话，未等待或清理。最终回滚保留 deleting，含查证共关闭 4 个会话，提交后模拟回执丢失则查证成功，连接全部归还。注入部分向量写入、向量删除和文件失败，HTTP 500 含错误编号。线程清理中取消仍拒绝重入，原 UID 重试清掉全部 4 个映射。
+- 另用已发布条目核对，标记 deleting 后旧向量仍在时混合检索命中从 1 变 0，后来的索引只跳过一次。临时替换运行标记后，旧 worker 只置位自己的 Event，保留新标记。
+- 收尾三（`048b5ee7`）。控制台可直接删除处理中或暂停请求中的条目。确认后逐行禁用操作并隐藏进度，批量逐个执行，成功后移除并作废在途查询。失败按来源保留条目名、原因和可用编号，支持刷新、关闭和明确失败后的原 UID 重试。409、网络异常或超时只提示刷新，同一页面保留操作限制，不自动重试。完整重载后若只见持久化 deleting，显示“删除未完成”并可手动重试。
+- 按 PLAN 运行前端四个指定文件，12 passed，`pnpm typecheck` 通过。内存加载 Vue、Pinia、Store 和 Runtime 模拟请求，覆盖 GET 先缺行、旧列表晚于 200、混合批次、409、404、响应丢失且回查失败、切页继续执行、回页重试。迟到暂停回执和旧 SSE 未恢复已删除行，另一行保持 80%，断流未覆盖真实错误编号。
+- 在根目录扫描 `backend/app`、`backend/benchmarks`、`backend/tests`，未发现 `.begin() as session`。执行 `git diff --check` 通过。只调整既有测试，时序与故障注入为临时实验。未做浏览器端到端、真实网络超时、全量、Live、持久化 Chroma 或性能测试。同步 DELETE 会等待当前不可中断操作，仍限单应用实例、单事件循环。
 
 ## P3.6 收尾核对
+
+以下为收尾前核对记录，旧状态与限制仅用于对照。
 
 | 项目 | 当前源码和交付边界 |
 | --- | --- |
 | A、B 保留 | [管理器](../../backend/app/services/jobs/rag_job_manager.py)按 Job 缓存最近 500 条，每个 SSE 订阅有独立的 100 条队列。溢出时只移除该订阅并 `shutdown()`，读完已入队事件后退出。[控制台](../../frontend/src/console/composables/sources/useSourceItemsRuntime.ts)静默回查。维持现状，避免挤掉其他条目的终态和错误信息。 |
-| C 当前限制 | [删除服务](../../backend/app/services/sources/deletion.py)的 `_claim` 排除 PROCESSING、PAUSE_REQUESTED，且在首次事务读取向量 ID。[行权限](../../frontend/src/console/services/sources/source-mappers.ts)同步拒绝删除。[`_write_batch`](../../backend/app/rag/indexing/indexer.py) 通过检查点后仍可能写 SQL 和向量，不能只放开状态。 |
-| C 待实施 | 手动先提交 DELETING，等本条目停写后读取最新映射并清理。自动清理仍跳过活跃条目。确认后原行显示“删除中”，收到 200 才移除。失败保留原行，明确显示条目名、原因及可用的错误编号，提供回查和重试。 |
+| C 首版限制 | [删除服务](../../backend/app/services/sources/deletion.py)的 `_claim` 排除 PROCESSING、PAUSE_REQUESTED，且在首次事务读取向量 ID。[行权限](../../frontend/src/console/services/sources/source-mappers.ts)同步拒绝删除。[`_write_batch`](../../backend/app/rag/indexing/indexer.py) 通过检查点后仍可能写 SQL 和向量，不能只放开状态。 |
+| C 原计划 | 手动先提交 DELETING，等本条目停写后读取最新映射并清理。自动清理仍跳过活跃条目。确认后原行显示“删除中”，收到 200 才移除。失败保留原行，明确显示条目名、原因及可用的错误编号，提供回查和重试。 |
 
-**已确认的删除体验。** 以[收尾三](PLAN.md#收尾三-控制台删除反馈)为准。前端仅用每条 DELETE 的在途信息控制“删除中”。后端等待停写与清理时共用 DELETING，无需新增 DELETE_REQUESTED。未完成的删除可按原 UID 重试。本轮只核对源码和更新规划文档，未修改业务代码、运行测试或生成 API。下文的通过记录对应首版提交。
+**已确认的删除体验。** 以[收尾三](PLAN.md#收尾三-控制台删除反馈)为准。前端仅用每条 DELETE 的在途信息控制“删除中”。后端等待停写与清理时共用 DELETING，无需新增 DELETE_REQUESTED。未完成的删除可按原 UID 重试。规划阶段只核对源码和更新规划文档，未修改业务代码、运行测试或生成 API。下文的通过记录对应首版提交。
 
 ## 会话与事务复核
 
@@ -51,7 +56,7 @@
 
 `codex/fix-source-item-deletion` 从 `ebf97f17` 创建，实施提交 `65dfd4f6`。手动删除和过期网页共用 [删除服务](../../backend/app/services/sources/deletion.py)。先提交 DELETING，再在事务外清理向量和文件，最后按来源、条目 ID、UID 与状态删除。首版控制台只在读到 deleting 时显示“删除中”。失败后回查，可重试原 DELETE。
 
-- 隔离 SQLite 开启外键和 FTS。首版领取先提交时手动 DELETE 返回 409，此项将在收尾时改为允许删除。删除先提交时索引跳过，同 UID 删除、重命名、下载均为 409，另一 UID 可同时删除。暂停回执为 deleting。模拟 304、相同正文和变化正文均跳过，元数据与哈希不变。
+- 隔离 SQLite 开启外键和 FTS。首版领取先提交时手动 DELETE 返回 409，收尾后已允许删除。删除先提交时索引跳过，同 UID 删除、重命名、下载均为 409，另一 UID 可同时删除。暂停回执为 deleting。模拟 304、相同正文和变化正文均跳过，元数据与哈希不变。
 - 注入首次回滚后保留 completed 和映射。文件、向量、最后事务回滚或清理中取消后保留 deleting 和映射。存储 ValueError 经 HTTP 返回 500。等待外部操作退出期间重入返回 409。重试成功，文件已不存在时 fileDeleted=false，再次请求为 404。最后提交成功后模拟回执丢失，新会话查证后返回成功。
 - 使用隔离条目模拟 URL_LIST 清理，向量异常得到带 error_id 的 item_failed，cleanup_failed=1、pruned=0。下次自动跳过，手动可重试。暂停条目自动跳过、手动可删，同批其他三项清理成功。候选 ID 和 key 不匹配时拒绝删除。
 - 临时 SQLite 执行 Alembic 至 `9c334119d1f9`，状态列 VARCHAR(15)，无需改表。数据库写入 DELETING，旧枚举读取抛 LookupError，新版重试后遗留计数为零。
@@ -111,7 +116,7 @@ P3.5 评审收尾未涉及前端或 API 结构变更，未运行前端、全量�
 | P2 混合检索 | PR #20 合入 `d28beb24`。[HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测复用。20 项定向非 Live 测试通过，四条执行路径的顺序、分数和扩展次数一致，已对照空范围、越界过滤、调试隔离、模型预算与 OpenAPI。 |
 | P3 索引构建 | 经人工评审，随 PR #21 合入 `ff08291c`。`4d12e158` 抽出 [DocumentIndexer](../../backend/app/rag/indexing/indexer.py)，`55969b1e` 接入 Service 与评测，`a468dd67` 清理旧路径，`4725dd04` 记录结果。32 项定向非 Live 测试、Smoke 10 条、Ruff 和 OpenAPI 对照通过。 |
 | P3.5 业务事务 | PR #21 合入 `ff08291c`，包含[主体交付](#p35-主体交付与基线)和[评审收尾](#p35-评审收尾结果)两项修复。 |
-| P3.6 独立修复 | [待办与复现证据](#待办与复现证据)记录请求冲突、SSE 退出及删除竞争的原始证据。首版已在本地交付，删除优先级和失败反馈见[收尾核对](#p36-收尾核对)。 |
+| P3.6 独立修复 | [待办与复现证据](#待办与复现证据)记录请求冲突、SSE 退出及删除竞争的原始证据。首版及收尾已在本地交付，删除优先级和失败反馈见[收尾交付](#p36-收尾交付)。 |
 | P4 / P5 | [Web](../../backend/app/main.py) 与 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍重复装配，评测建库仍用 Service。先确定 `app/rag/` 内 `RAGRuntime` 的最小接口与资源所有权，再迁入两个调用方，对照 Web 契约和评测语义。 |
 
 ## P3.5 主体交付与基线
