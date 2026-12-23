@@ -1,4 +1,5 @@
 from io import BytesIO
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import UploadFile
@@ -151,6 +152,7 @@ async def test_source_item_rename_download_delete_and_source_cleanup(
     download = await item_service.get_download_info(source=source, source_item=item)
     await db_session.commit()
     deleted = await SourceItemDeletionService(
+        wait_for_item=AsyncMock(),
         session_factory=session_factory,
         vector_db=fake_vector_db,
         file_storage=file_storage,

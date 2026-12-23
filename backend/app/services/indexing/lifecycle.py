@@ -26,7 +26,7 @@ class SourceItemLifecycle:
 
     async def claim(
         self, *, source_uid: str, source_item_uid: str, resume_only: bool = False
-    ) -> IngestClaim | Status:
+    ) -> IngestClaim | Status | None:
         async with self.session_factory() as session, session.begin():
             crud = SourceCRUD(session)
             acquired = await crud.claim_source_item_for_ingest(
@@ -40,9 +40,8 @@ class SourceItemLifecycle:
                 source_uid=source_uid, source_item_uid=source_item_uid
             )
             if pair is None:
-                raise LookupError(
-                    f"Source item {source_item_uid} not found in {source_uid}"
-                )
+                # 通过入口校验的条目可能在等待名额时被删除
+                return None
             source, item = pair
             if not acquired:
                 return item.status

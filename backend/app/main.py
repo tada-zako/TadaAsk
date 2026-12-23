@@ -340,7 +340,10 @@ async def _initialize_services(
     )
     app.state.source_item_indexing_service = indexing_service
     app.state.source_item_deletion_service = SourceItemDeletionService(
-        session_factory=session_factory, file_storage=file_storage, vector_db=vector_db
+        wait_for_item=indexing_service.wait_for_item,
+        session_factory=session_factory,
+        file_storage=file_storage,
+        vector_db=vector_db,
     )
     app.state.web_crawl_sync_service = WebCrawlSyncService(
         session_factory=session_factory,

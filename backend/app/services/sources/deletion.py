@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -36,6 +37,7 @@ class SourceItemDeletionService:
     session_factory: async_sessionmaker[AsyncSession]
     vector_db: VectorDatabase
     file_storage: FileStorage
+    wait_for_item: Callable[[str], Awaitable[None]]
     _active: set[tuple[str, str]] = field(default_factory=set, init=False)
 
     async def delete_source_item(
@@ -52,7 +54,11 @@ class SourceItemDeletionService:
             )
         self._active.add(key)
         try:
-            target = await self._claim(source_uid, source_item_uid, stale)
+            await self._mark_deleting(*key, stale=stale)
+            if stale is None:
+                # 当前批次可能还会提交片段映射，等它停写后再读取清单
+                await self.wait_for_item(source_item_uid)
+            target = await self._load_target(*key)
             file_deleted = await self._cleanup(target)
             await self._finish(source_uid, source_item_uid, target.item_id)
             return SourceItemDeleteResult(len(target.vector_ids), file_deleted)
@@ -61,12 +67,14 @@ class SourceItemDeletionService:
         finally:
             self._active.remove(key)
 
-    async def _claim(
-        self, source_uid: str, item_uid: str, stale: tuple[int, str] | None
-    ) -> _DeletionTarget:
-        allowed = [Status.PENDING, Status.FAILED, Status.COMPLETED]
-        if stale is None:
-            allowed.extend((Status.PAUSED, Status.DELETING))
+    async def _mark_deleting(
+        self, source_uid: str, item_uid: str, *, stale: tuple[int, str] | None
+    ) -> None:
+        allowed = (
+            tuple(Status)
+            if stale is None
+            else (Status.PENDING, Status.FAILED, Status.COMPLETED)
+        )
         async with self.session_factory() as session, session.begin():
             crud = SourceCRUD(session)
             claimed = await crud.claim_source_item_for_deletion(
@@ -75,15 +83,19 @@ class SourceItemDeletionService:
                 allowed=allowed,
                 stale=stale,
             )
+            if not claimed:
+                if stale is None:
+                    raise SourceItemMissingError("Source item not found")
+                raise SourceItemDeleteConflictError("Stale item is busy or has changed")
+
+    async def _load_target(self, source_uid: str, item_uid: str) -> _DeletionTarget:
+        async with self.session_factory() as session:
+            crud = SourceCRUD(session)
             pair = await crud.get_source_and_item_by_uid(
                 source_uid=source_uid, source_item_uid=item_uid
             )
-            if pair is None:
-                raise SourceItemMissingError("Source item not found")
-            if not claimed:
-                raise SourceItemDeleteConflictError(
-                    "Source item is busy or has changed"
-                )
+            if pair is None or pair[1].status != Status.DELETING:
+                raise SourceItemDeletionError("Deletion target changed")
             source, item = pair
             ids = await crud.list_vector_ids_by_source_item_id(source_item_id=item.id)
             return _DeletionTarget(
