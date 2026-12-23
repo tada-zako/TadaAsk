@@ -1,6 +1,12 @@
 # TadaAsk 后端架构升级进度
 
-**核对基线为 `main@ff08291c`。P3.6 A、B 已实施，下一步在独立分支评审 C。**
+**核对基线为 `main@ff08291c`（PR #21）。P3.6 A、B、C 已在本地分阶段提交，待评审。P4、P5 未开始。**
+
+## 下一会话从这里开始
+
+1. 阅读 [AGENTS.md](../../AGENTS.md) 和 [PLAN.md](PLAN.md)，以本页交付记录判断实施进度。PLAN 中的待办描述保留规划时的基线。
+2. 先评审 `main..codex/fix-rag-jobs`（A、B），再评审 `codex/fix-rag-jobs..codex/fix-source-item-deletion`（C）。第二个分支包含前一个分支的全部提交。均未推送或合并。
+3. 前后端同步升级。回退前停止新删除，用新版按原 UID 处理遗留条目，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。整源删除与任务启动竞争、跨域显式续接仍按 [独立评估](PLAN.md#独立评估不随-p36-实施) 处理。评审后再设计 P4。
 
 ## P3.6 A 与 B
 
@@ -8,17 +14,33 @@
 
 - A（`eb79e745`）抓取独占，索引和恢复独立受理。按未结束 UID 固定跳过范围，普通索引可重建，服务实例共享 5 个名额。202 不预写状态，按任务跟踪进度并合并刷新。后端第一、二组共 19 passed。排序 OpenAPI 相比基线仅三个启动 POST 变化，使用本地 8000 端口运行 pnpm update-api。
 - A 隔离 SQLite、HTTP 与模拟向量库实验中，第一项仍 processing，混合批次已完成第二项并写入向量，completed=1、skipped=1。全部重复仅开始、跳过、结束，状态为空。第一项未结束即可重建第二项。跨来源占满五个名额时第六项仅发开始事件并保持 pending，释放后六项全部 completed。
-- B 队列关闭后排空，控制台断流立即校正，仍活跃时共用 5 秒定时查询。后端第一组 5 passed，OpenAPI 与 A 完全相同。隔离异步实验中，满载正常结束和溢出均读完 2–101 并退出，快端收到 102，慢端退出时任务仍运行，从 101 回放得到 102，取消后快端退出。
+- B（`ebf97f17`）队列关闭后排空，控制台断流立即校正，仍活跃时共用 5 秒定时查询。后端第一组 5 passed，OpenAPI 与 A 完全相同。隔离异步实验中，满载正常结束和溢出均读完 2–101 并退出，快端收到 102，慢端退出时任务仍运行，从 101 回放得到 102，取消后快端退出。
 - 内存加载 Runtime，模拟流尾和异常，两个 UID 共用一个 5000 ms 定时器，连续两轮保留 0.8 且无提示、无重连，完成后清除进度和定时器。刷新中受理后迅速结束的任务在下一轮移除。
 - A、B 各执行 Ruff 格式化和检查、四个前端文件 12 passed、pnpm typecheck，均通过。未穷举所有排队、暂停、失败、历史回放和切页时序，未做浏览器实测或性能压测。
 
+### 补充验证
+
+- 模拟抓取与 HTTP 请求核对两种 409 detail。两个同源任务中一个取消后仍拒绝抓取，最后一个结束后返回 202。领取前和领取后重复提交均跳过。延迟第二个 runner 到前一个失败、暂停、成功后执行，三次均只跳过一次。暂停恢复 202，其他状态恢复 400。重建复用正文，模拟混合检索命中由 1 变 0，成功发布后恢复 1。
+- 回放期间溢出仍连续排空。首次调度前取消后状态为 cancelled，失败时订阅者收到 sync_failed 并退出。模拟查询失败后定时器停止，手动刷新恢复，百分比保留且原流没有重连。
+
+## P3.6 C 删除与领取
+
+`codex/fix-source-item-deletion` 从 `ebf97f17` 创建，实施提交 `65dfd4f6`。手动删除和过期网页共用 [删除服务](../../backend/app/services/sources/deletion.py)。先提交 DELETING，再在事务外清理向量和文件，最后按来源、条目 ID、UID 与状态删除。控制台展示“删除中”，失败后回查，可重试原 DELETE。
+
+- 隔离 SQLite 开启外键和 FTS。领取先提交时 HTTP 删除为 409。删除先提交时索引跳过，同 UID 删除、重命名、下载均为 409，另一 UID 可同时删除。暂停回执为 deleting。模拟 304、相同正文和变化正文均跳过，元数据与哈希不变。
+- 注入首次回滚后保留 completed 和映射。文件、向量、最后事务回滚或清理中取消后保留 deleting 和映射。存储 ValueError 经 HTTP 返回 500。等待外部操作退出期间重入返回 409。重试成功，文件已不存在时 fileDeleted=false，再次请求为 404。最后提交成功后模拟回执丢失，新会话查证后返回成功。
+- 使用隔离条目模拟 URL_LIST 清理，向量异常得到带 error_id 的 item_failed，cleanup_failed=1、pruned=0。下次自动跳过，手动可重试。暂停条目自动跳过、手动可删，同批其他三项清理成功。候选 ID 和 key 不匹配时拒绝删除。
+- 临时 SQLite 执行 Alembic 至 `9c334119d1f9`，状态列 VARCHAR(15)，无需改表。数据库写入 DELETING，旧枚举读取抛 LookupError，新版重试后遗留计数为零。
+- 执行 PLAN 第三组后端测试 19 passed，最终加上 test_rag_jobs.py 共 22 passed。仅格式化变更的 Python 文件，`uv run --no-sync ruff check app tests` 通过。排序 OpenAPI 相比 B 仅条目状态、删除、重命名和下载变化。对本地 8000 端口执行 `pnpm update-api`，四个前端文件 12 passed，`pnpm typecheck` 和 `git diff --check` 通过。
+- 仅更新既有测试，额外时序与故障验证为临时实验。未做真实浏览器端到端、全量、Live、真实模型、外部抓取、持久化 Chroma 或性能验证。未穷举多向量部分失败、查证会话自身失败和进程强杀。适用范围为单实例、单事件循环。
+
 以下为实施前的规划与历史记录。
 
-## P3.6 规划核对
+## P3.6 规划核对（实施前）
 
-本轮仅更新 PLAN 和 PROGRESS。以下决策已确认，尚未写入实现。没有修改代码或测试，也没有执行 P3.6 行为验收或性能测试。
+规划阶段仅更新 PLAN 和 PROGRESS。以下源码描述及决策以 main@ff08291c 为准。
 
-### 当前源码
+### 规划时源码
 
 - [三个入口](../../backend/app/api/admin/endpoints/source.py)共用来源分组，[管理器](../../backend/app/services/jobs/rag_job_manager.py)仍返回同组旧 Job。[领取](../../backend/app/services/indexing/lifecycle.py)已按条目做条件更新，普通索引尚不允许 COMPLETED。[并发上限](../../backend/app/services/indexing/source_item_indexing.py)仍是每次 `_run_ingest` 各 5 条。
 - [Store](../../frontend/src/console/stores/source.ts) 与 [Runtime](../../frontend/src/console/composables/sources/useSourceItemsRuntime.ts)已有任务数组和按 UID 订阅的能力，仍会预写处理状态。跳过事件会触发进度清理，[表格](../../frontend/src/console/components/sources/SourceItemsTablePanel.vue)在没有百分比时可能显示 0%。
@@ -65,7 +87,7 @@ P3.5 评审收尾未涉及前端或 API 结构变更，未运行前端、全量�
 | P2 混合检索 | PR #20 合入 `d28beb24`。[HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测复用。20 项定向非 Live 测试通过，四条执行路径的顺序、分数和扩展次数一致，已对照空范围、越界过滤、调试隔离、模型预算与 OpenAPI。 |
 | P3 索引构建 | 经人工评审，随 PR #21 合入 `ff08291c`。`4d12e158` 抽出 [DocumentIndexer](../../backend/app/rag/indexing/indexer.py)，`55969b1e` 接入 Service 与评测，`a468dd67` 清理旧路径，`4725dd04` 记录结果。32 项定向非 Live 测试、Smoke 10 条、Ruff 和 OpenAPI 对照通过。 |
 | P3.5 业务事务 | PR #21 合入 `ff08291c`，包含[主体交付](#p35-主体交付与基线)和[评审收尾](#p35-评审收尾结果)两项修复。 |
-| P3.6 独立修复 | [待办与复现证据](#待办与复现证据)涵盖请求冲突、SSE 退出及删除竞争，均待实施。 |
+| P3.6 独立修复 | [待办与复现证据](#待办与复现证据)记录请求冲突、SSE 退出及删除竞争的原始证据。三项已在本地交付，见本页顶部。 |
 | P4 / P5 | [Web](../../backend/app/main.py) 与 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍重复装配，评测建库仍用 Service。先确定 `app/rag/` 内 `RAGRuntime` 的最小接口与资源所有权，再迁入两个调用方，对照 Web 契约和评测语义。 |
 
 ## P3.5 主体交付与基线
