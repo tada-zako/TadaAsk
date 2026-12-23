@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from loguru import logger
 
+from app.core.exceptions import RAGJobConflictError
 from app.api.schemas import RAGSyncEvent
 from app.core.constants import IngestStage, RAGJobStatus, RAGJobType, RAGSyncEventType
 
@@ -37,6 +38,7 @@ class RAGJob:
     job_type: RAGJobType
     source_uid: str
     source_item_uids: list[str] = field(default_factory=list)
+    unfinished_item_uids: set[str] = field(default_factory=set)
     status: RAGJobStatus = RAGJobStatus.QUEUED
     active_group: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -60,9 +62,6 @@ class RAGJobManager:
 
     def __init__(self):
         self._jobs: dict[str, RAGJob] = {}
-        self._active_by_group: dict[
-            str, str
-        ] = {}  # group_key -> job_uid; 便于前端基于 group_key 查询对应的 active job
         self._lock = asyncio.Lock()
 
     async def start_job(
@@ -74,38 +73,30 @@ class RAGJobManager:
         source_item_uids: list[str] | None = None,
         active_group: str | None = None,
     ) -> RAGJob:
-        """创建并启动后台 job；
-        相同 active_group 的运行中 job 会被复用"""
+        """在同一临界区裁决抓取冲突并分配未结束的条目"""
         async with self._lock:
-            # 持有锁，确保同一 source_uid 只有一个 active job
+            peers = [
+                j
+                for j in self.list_active_jobs()
+                if active_group and j.active_group == active_group
+            ]
+            crawl = RAGJobType.WEB_CRAWL_SYNC
+            if any(j.job_type == crawl for j in peers):
+                raise RAGJobConflictError("source_crawl_active")
+            if job_type == crawl and peers:
+                raise RAGJobConflictError("source_ingest_active")
 
-            if active_group:
-                # 检查是否已经有对应的 active job
-                active_job_uid = self._active_by_group.get(active_group)
-                active_job = self._jobs.get(active_job_uid) if active_job_uid else None
-                if active_job and active_job.status in (
-                    RAGJobStatus.QUEUED,
-                    RAGJobStatus.RUNNING,
-                ):
-                    # 目标 job 已经存在并且处于运行中
-                    logger.bind(
-                        event="rag.job.reused",
-                        job_uid=active_job.job_uid,
-                        source_uid=active_job.source_uid,
-                    ).info("Active RAG job reused")
-                    return active_job
-
-            # 创建新的 job 对象
+            requested = list(source_item_uids or [])
+            busy = {uid for j in peers for uid in j.unfinished_item_uids}
             job = RAGJob(
                 job_uid=f"rag_{uuid.uuid4().hex}",
                 job_type=job_type,
                 source_uid=source_uid,
-                source_item_uids=list(source_item_uids or []),
+                source_item_uids=requested,
+                unfinished_item_uids=set(requested) - busy,
                 active_group=active_group,
             )
             self._jobs[job.job_uid] = job
-            if active_group:
-                self._active_by_group[active_group] = job.job_uid
 
             with logger.contextualize(job_uid=job.job_uid, source_uid=job.source_uid):
                 job.task = asyncio.create_task(self._run_job(job=job, runner=runner))
@@ -251,12 +242,23 @@ class RAGJobManager:
         finally:
             # 最后处理 job 状态
             job.finished_at = datetime.now(UTC)
-            await self._clear_active_group(job)
             await self._notify_job_finished(job)
 
     async def _emit(self, *, job: RAGJob, event: RAGSyncEvent) -> None:
         """缓存并广播事件。"""
         async with self._lock:
+            if (
+                job.job_type != RAGJobType.WEB_CRAWL_SYNC
+                and event.source_item_uid
+                and event.event
+                in (
+                    RAGSyncEventType.ITEM_COMPLETED,
+                    RAGSyncEventType.ITEM_FAILED,
+                    RAGSyncEventType.ITEM_PAUSED,
+                    RAGSyncEventType.ITEM_SKIPPED,
+                )
+            ):
+                job.unfinished_item_uids.discard(event.source_item_uid)
             stored_event = StoredRAGJobEvent(
                 sequence=job.next_event_sequence,
                 event=event,
@@ -276,16 +278,6 @@ class RAGJobManager:
                 async with self._lock:
                     # 订阅者队列已满，认为当前订阅者长时间未消费（不一定完全失联），移除该订阅者
                     job.subscribers.discard(queue)
-
-    async def _clear_active_group(self, job: RAGJob) -> None:
-        """只清理仍指向当前 job 的 active 映射"""
-        if not job.active_group:
-            return
-
-        async with self._lock:
-            # 启动锁，避免旧 job 误删新 job
-            if self._active_by_group.get(job.active_group) == job.job_uid:
-                self._active_by_group.pop(job.active_group, None)
 
     async def _notify_job_finished(self, job: RAGJob) -> None:
         """通知订阅者 job 已结束"""

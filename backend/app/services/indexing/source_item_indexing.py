@@ -1,8 +1,8 @@
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Set
+from dataclasses import dataclass, field
 from functools import partial
 
 from loguru import logger
@@ -79,6 +79,12 @@ class SourceItemIndexingService:
     lifecycle: SourceItemLifecycle
     contents: DocumentContentService
     indexer: DocumentIndexer
+    _semaphore: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(RAG_INGEST_MAX_CONCURRENCY),
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     async def request_pause_ingest(
         self, *, source_uid: str, source_item_uids: list[str]
@@ -100,21 +106,40 @@ class SourceItemIndexingService:
         ]
 
     def resume_source_items(
-        self, *, source_uid: str, source_item_uids: list[str]
+        self,
+        *,
+        source_uid: str,
+        source_item_uids: list[str],
+        skip_uids: Set[str] = frozenset(),
     ) -> AsyncIterator[RAGSyncEvent]:
         return self._run_ingest(
-            source_uid=source_uid, source_item_uids=source_item_uids, resume_only=True
+            source_uid=source_uid,
+            source_item_uids=source_item_uids,
+            skip_uids=skip_uids,
+            resume_only=True,
         )
 
     def ingest_source_items(
-        self, *, source_uid: str, source_item_uids: list[str]
+        self,
+        *,
+        source_uid: str,
+        source_item_uids: list[str],
+        skip_uids: Set[str] = frozenset(),
     ) -> AsyncIterator[RAGSyncEvent]:
         return self._run_ingest(
-            source_uid=source_uid, source_item_uids=source_item_uids, resume_only=False
+            source_uid=source_uid,
+            source_item_uids=source_item_uids,
+            skip_uids=skip_uids,
+            resume_only=False,
         )
 
     async def _run_ingest(
-        self, *, source_uid: str, source_item_uids: list[str], resume_only: bool
+        self,
+        *,
+        source_uid: str,
+        source_item_uids: list[str],
+        skip_uids: Set[str] = frozenset(),
+        resume_only: bool,
     ) -> AsyncIterator[RAGSyncEvent]:
         ingest_log = logger.bind(source_uid=source_uid)
         ingest_log.bind(
@@ -122,7 +147,6 @@ class SourceItemIndexingService:
             source_item_count=len(source_item_uids),
         ).info("Document ingest run started")
         queue: asyncio.Queue[RAGSyncEvent | WorkerDone] = asyncio.Queue()
-        semaphore = asyncio.Semaphore(RAG_INGEST_MAX_CONCURRENCY)
 
         # 输出开始事件
         yield RAGSyncEvent(
@@ -135,7 +159,7 @@ class SourceItemIndexingService:
 
         async def worker(source_item_uid: str) -> None:
             """单个文档 ingest worker"""
-            async with semaphore:
+            async with self._semaphore:
                 with logger.contextualize(
                     source_uid=source_uid,
                     source_item_uid=source_item_uid,
@@ -150,15 +174,26 @@ class SourceItemIndexingService:
                     finally:
                         await queue.put(WorkerDone(source_item_uid=source_item_uid))
 
-        # 启动 worker 处理文档
-        tasks = [asyncio.create_task(worker(uid)) for uid in source_item_uids]
-        completed = 0
-        # 统计不同状态的文档数量
         counters = RAGSyncCounters()
+        work = []
+        for uid in source_item_uids:
+            if uid in skip_uids:
+                counters.skipped += 1
+                yield RAGSyncEvent(
+                    event=RAGSyncEventType.ITEM_SKIPPED,
+                    source_uid=source_uid,
+                    source_item_uid=uid,
+                    ingest_stage=IngestStage.SKIPPED,
+                    message="Item already scheduled by another job",
+                )
+            else:
+                work.append(uid)
 
+        tasks = [asyncio.create_task(worker(uid)) for uid in work]
+        completed = 0
         try:
             # 等待 worker 处理完成，同时输出事件
-            while completed < len(source_item_uids):
+            while completed < len(tasks):
                 event = await queue.get()
 
                 if isinstance(event, WorkerDone):

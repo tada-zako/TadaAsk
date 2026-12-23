@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from app.core.exceptions import RAGJobConflictError
 from app.api.schemas import RAGSyncEvent
 from app.core.constants import IngestStage, RAGJobStatus, RAGJobType, RAGSyncEventType
 from app.services.jobs.rag_job_manager import RAGJobManager
@@ -17,7 +18,7 @@ def event(source_uid: str, message: str) -> RAGSyncEvent:
 
 
 @pytest.mark.asyncio
-async def test_job_group_is_mutually_exclusive_and_releases_after_completion() -> None:
+async def test_crawl_conflicts_with_ingest_and_releases_after_completion() -> None:
     manager = RAGJobManager()
     release = asyncio.Event()
 
@@ -31,14 +32,15 @@ async def test_job_group_is_mutually_exclusive_and_releases_after_completion() -
         active_group="source:source",
         runner=blocking_runner,
     )
-    second = await manager.start_job(
-        job_type=RAGJobType.WEB_CRAWL_SYNC,
-        source_uid="source",
-        active_group="source:source",
-        runner=blocking_runner,
-    )
+    with pytest.raises(RAGJobConflictError, match="^source_ingest_active$"):
+        await manager.start_job(
+            job_type=RAGJobType.WEB_CRAWL_SYNC,
+            source_uid="source",
+            active_group="source:source",
+            runner=blocking_runner,
+        )
 
-    assert second is first
+    assert manager.list_active_jobs() == [first]
     release.set()
     await first.task
     assert first.status == RAGJobStatus.COMPLETED
@@ -67,7 +69,10 @@ async def test_job_replays_sequences_to_subscribers_and_records_failures() -> No
         runner=successful_runner,
     )
     await job.task
-    replayed = [stored async for stored in manager.subscribe(job_uid=job.job_uid, after_sequence=1)]
+    replayed = [
+        stored
+        async for stored in manager.subscribe(job_uid=job.job_uid, after_sequence=1)
+    ]
 
     assert job.status == RAGJobStatus.COMPLETED
     assert [stored.sequence for stored in replayed] == [2]

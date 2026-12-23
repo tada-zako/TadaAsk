@@ -17,6 +17,7 @@ import SourceSettingsSheet from "./SourceSettingsSheet.vue";
 const props = defineProps<{
   sourceType: "local-file" | "web-crawl";
   source?: SourceRead | null;
+  hasActiveJobs?: boolean;
   isMutating?: boolean;
   searchQuery?: string;
 }>();
@@ -95,7 +96,7 @@ function handleFileChange(event: Event): void {
       type="button"
       :aria-label="primaryActionAriaLabel"
       size="sm"
-      :disabled="!source || isMutating"
+      :disabled="!source || isMutating || (isWebCrawl && hasActiveJobs)"
       @click="handlePrimaryAction"
     >
       <RefreshCw v-if="isWebCrawl" class="size-4" />

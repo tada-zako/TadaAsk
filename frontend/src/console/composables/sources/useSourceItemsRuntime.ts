@@ -5,12 +5,15 @@ import { getErrorMessage } from "@/console/lib/api-result";
 import { normalizeProgress } from "@/console/lib/normalize";
 import { formatErrorWithReference } from "@/shared/api/error-reference";
 import {
+  listActiveSourceJobs,
+  loadSourceWorkspace,
   streamRagJobEvents,
   toSourceItemRow,
   toSourceRow,
   type SourceJobViewModel,
   type SourceTone,
 } from "@/console/services/source-workspace";
+import { JobStartConflict } from "@/console/services/sources/source-jobs";
 import { useSourceStore } from "@/console/stores/source";
 import type {
   RAGJobCounters,
@@ -48,7 +51,21 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   // ------ 响应式变量 ------
   const searchQuery = ref("");
   const selectedItemUids = ref<string[]>([]);
-  const progressByItemUid = ref<Record<string, number>>({}); // source item uid -> progress number
+  const progressByItemUid = ref<
+    Record<string, { jobUid: string; progress: number }>
+  >({});
+  const notice = ref("");
+  const refreshError = ref("");
+  function createPage() {
+    return {
+      uid: options.sourceUid.value,
+      controller: new AbortController(),
+      refreshing: false,
+      pending: false,
+    };
+  }
+  let page = createPage();
+  let crawlUid: string | undefined;
   const syncProgressBySourceUid = ref<Record<string, number>>({});
   const syncMessageBySourceUid = ref<Record<string, string | null>>({});
   const syncErrorBySourceUid = ref<Record<string, string | null>>({});
@@ -64,8 +81,6 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   >({});
 
   const controllersByJobUid = new Map<string, AbortController>();
-  const jobSourceUidByJobUid = new Map<string, string>();
-  const lastEventIdByJobUid = new Map<string, string>();
   const syncHideTimersBySourceUid = new Map<
     string,
     ReturnType<typeof setTimeout>
@@ -90,13 +105,16 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
       return [];
     }
 
-    return rawItems.value.map((item) =>
-      toSourceItemRow(
+    return rawItems.value.map((item) => {
+      const row = toSourceItemRow(
         item,
         currentSource.sourceType,
-        progressByItemUid.value[item.uid] ?? null,
-      ),
-    );
+        progressByItemUid.value[item.uid]?.progress ?? null,
+      );
+      return syncJob.value
+        ? { ...row, canIndex: false, canResume: false }
+        : row;
+    });
   });
 
   const filteredRows = computed(() => {
@@ -152,10 +170,92 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     () => syncJob.value?.statusTone ?? sourceRow.value?.statusTone ?? "muted",
   );
 
-  async function loadWorkspace(): Promise<void> {
-    await sourceStore.loadSourceWorkspace(options.sourceUid.value);
-    await sourceStore.loadActiveJobs();
-    connectActiveJobs();
+  const ingestCount = computed(
+    () => activeJobs.value.filter((j) => j.jobType !== "web_crawl_sync").length,
+  );
+
+  async function loadWorkspace() {
+    if (page.controller.signal.aborted) page = createPage();
+    await refresh(page);
+  }
+
+  async function refresh(current: typeof page) {
+    const {
+      uid,
+      controller: { signal },
+    } = current;
+    if (signal.aborted) return;
+    if (current.refreshing) {
+      current.pending = true;
+      return;
+    }
+    current.refreshing = true;
+    if (!source.value) sourceStore.isLoading = true;
+    try {
+      do {
+        current.pending = false;
+        try {
+          const jobs = (await listActiveSourceJobs()).filter(
+            (j) => j.sourceUid === uid,
+          );
+          if (signal.aborted || current.pending) continue;
+          const before = new Map(
+            rawItems.value.map((item) => [item.uid, item]),
+          );
+          const previousSource = source.value;
+          const workspace = await loadSourceWorkspace(uid);
+          if (signal.aborted || current.pending) continue;
+          // 只覆盖请求期间没有被事件或本地操作更新的行
+          const latest = new Map(
+            rawItems.value.map((item) => [item.uid, item]),
+          );
+          const items = workspace.sourceItemRows
+            .map((row) => row.sourceItem)
+            .filter((item) => before.get(item.uid) === latest.get(item.uid));
+          const changed = rawItems.value.filter(
+            (item) => before.get(item.uid) !== item,
+          );
+          if (previousSource === source.value)
+            sourceStore.upsertSource(workspace.source);
+          sourceStore.setSourceItems(uid, [...changed, ...items]);
+          sourceStore.activeJobsBySourceUid[uid] = jobs;
+          reconcileJobs(jobs);
+          refreshError.value = "";
+        } catch (error) {
+          if (!signal.aborted && !current.pending)
+            refreshError.value = getErrorMessage(
+              error,
+              t("sources.service.errors.loadSource"),
+            );
+        }
+      } while (current.pending && !signal.aborted);
+    } finally {
+      current.refreshing = false;
+      if (!signal.aborted) sourceStore.isLoading = false;
+    }
+  }
+
+  function reconcileJobs(jobs: SourceJobViewModel[]) {
+    const live = new Set(jobs.map((j) => j.jobUid));
+    for (const [id, controller] of controllersByJobUid) {
+      if (!live.has(id)) {
+        controller.abort();
+        controllersByJobUid.delete(id);
+      }
+    }
+    for (const [uid, owner] of Object.entries(progressByItemUid.value)) {
+      const status = rawItems.value.find((i) => i.uid === uid)?.status;
+      if (
+        !live.has(owner.jobUid) ||
+        (status !== "processing" && status !== "pause_requested")
+      )
+        clearItemProgress(uid);
+    }
+    if (crawlUid && !live.has(crawlUid)) {
+      scheduleHideSyncPanel(page.uid);
+      crawlUid = undefined;
+    }
+    jobs.forEach(connectJob);
   }
 
   async function updateSource(input: SourceUpdatePayload): Promise<void> {
@@ -163,47 +263,49 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   }
 
   async function deleteSource(): Promise<void> {
-    clearSourceRuntimeState();
-    await sourceStore.deleteSource(options.sourceUid.value);
+    const current = page;
+    await sourceStore.deleteSource(current.uid);
+    if (current === page) clearSourceRuntimeState();
   }
 
   async function uploadFiles(files: File[]): Promise<void> {
     await sourceStore.uploadItems(options.sourceUid.value, files);
-    await sourceStore.loadSourceWorkspace(options.sourceUid.value);
   }
 
-  async function syncCrawl(): Promise<void> {
-    const job = await sourceStore.syncWebCrawl(options.sourceUid.value);
-    connectJob(job);
-  }
-
-  /** 重点函数；文档 indexing 入口 */
-  async function indexItems(itemUids: string[]): Promise<void> {
-    for (const itemUid of itemUids) {
-      // 设置 item progress 进度条对象
-      setItemProgress(itemUid, 0);
+  async function startJob(
+    request: (uid: string, signal: AbortSignal) => Promise<SourceJobViewModel>,
+  ) {
+    const current = page;
+    const { signal } = current.controller;
+    notice.value = "";
+    try {
+      const job = await request(current.uid, signal);
+      if (signal.aborted) return;
+      if (current.refreshing) current.pending = true;
+      connectJob(job);
+    } catch (error) {
+      if (signal.aborted) return;
+      notice.value =
+        error instanceof TypeError
+          ? t("sources.service.jobs.unknown")
+          : getErrorMessage(error, t("sources.service.errors.loadJobs"));
+      if (error instanceof JobStartConflict || error instanceof TypeError)
+        await refresh(current);
     }
+  }
 
-    // 首先请求后端创建 RAG job，并持有返回的 job 对象
-    const job = await sourceStore.indexItems(options.sourceUid.value, itemUids);
-    // 建立 SSE 观察接口长连接
-    connectJob(job);
+  function syncCrawl() {
+    return startJob((uid, signal) => sourceStore.syncWebCrawl(uid, signal));
+  }
+  function indexItems(ids: string[]) {
+    return startJob((uid, signal) => sourceStore.indexItems(uid, ids, signal));
+  }
+  function resumeItems(ids: string[]) {
+    return startJob((uid, signal) => sourceStore.resumeItems(uid, ids, signal));
   }
 
   async function pauseItems(itemUids: string[]): Promise<void> {
     await sourceStore.pauseItems(options.sourceUid.value, itemUids);
-  }
-
-  async function resumeItems(itemUids: string[]): Promise<void> {
-    for (const itemUid of itemUids) {
-      setItemProgress(itemUid, 0);
-    }
-
-    const job = await sourceStore.resumeItems(
-      options.sourceUid.value,
-      itemUids,
-    );
-    connectJob(job);
   }
 
   async function renameItem(itemUid: string, title: string): Promise<void> {
@@ -243,13 +345,15 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
    * 清空 source item workspace 当前相关的暂存数据，并断开 SSE 连接
    */
   function clearSourceRuntimeState(sourceUid = options.sourceUid.value): void {
-    disconnectSourceJobs(sourceUid);
+    page.controller.abort();
+    sourceStore.isLoading = false;
+    notice.value = refreshError.value = "";
+    for (const c of controllersByJobUid.values()) c.abort();
+    controllersByJobUid.clear();
+    crawlUid = undefined;
     clearSyncHideTimer(sourceUid);
-
-    for (const item of sourceStore.getSourceItems(sourceUid)) {
-      clearItemProgress(item.uid);
-    }
-
+    for (const uid of Object.keys(progressByItemUid.value))
+      clearItemProgress(uid);
     deleteRefKey(syncProgressBySourceUid, sourceUid);
     deleteRefKey(syncMessageBySourceUid, sourceUid);
     deleteRefKey(syncErrorBySourceUid, sourceUid);
@@ -259,85 +363,40 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     deleteRefKey(syncJobTypeBySourceUid, sourceUid);
   }
 
-  function connectActiveJobs(): void {
-    for (const job of activeJobs.value) {
-      connectJob(job);
+  function connectJob(job: SourceJobViewModel) {
+    if (controllersByJobUid.has(job.jobUid)) return;
+    if (job.jobType === "web_crawl_sync" && crawlUid !== job.jobUid) {
+      crawlUid = job.jobUid;
+      deleteRefKey(syncProgressBySourceUid, job.sourceUid);
+      deleteRefKey(syncCountersBySourceUid, job.sourceUid);
+      deleteRefKey(syncStageBySourceUid, job.sourceUid);
+      deleteRefKey(syncMessageBySourceUid, job.sourceUid);
+      deleteRefKey(syncErrorBySourceUid, job.sourceUid);
+      showSyncPanel(job);
     }
-  }
-
-  function connectJob(job: SourceJobViewModel): void {
-    // web crawl source view 展开 sync panel 展示
-    showSyncPanel(job);
-
-    if (controllersByJobUid.has(job.jobUid)) {
-      return;
-    }
-
-    // 设置 SSE 流式中断器
     const controller = new AbortController();
     controllersByJobUid.set(job.jobUid, controller);
-    jobSourceUidByJobUid.set(job.jobUid, job.sourceUid);
-
-    // 消费 SSE 流式数据
-    void consumeJobStream(job, controller);
+    void consumeJobStream(job, controller, page);
   }
 
-  function disconnectSourceJobs(sourceUid: string): void {
-    for (const [jobUid, jobSourceUid] of jobSourceUidByJobUid.entries()) {
-      if (jobSourceUid === sourceUid) {
-        controllersByJobUid.get(jobUid)?.abort();
-        controllersByJobUid.delete(jobUid);
-        jobSourceUidByJobUid.delete(jobUid);
-      }
-    }
-
-    hideSyncPanel(sourceUid);
-  }
-
-  /**
-   * 实际消耗 SSE 流式函数
-   */
   async function consumeJobStream(
     job: SourceJobViewModel,
     controller: AbortController,
-  ): Promise<void> {
+    current: typeof page,
+  ) {
+    const { signal } = controller;
     try {
-      // SSE API 建立连接
-      const stream = await streamRagJobEvents(job.jobUid, {
-        lastEventId: lastEventIdByJobUid.get(job.jobUid),
-        signal: controller.signal,
-      });
-
+      const stream = await streamRagJobEvents(job.jobUid, { signal });
       for await (const event of stream) {
-        if (controller.signal.aborted) {
-          break;
-        }
-
-        if (event.sseId) {
-          lastEventIdByJobUid.set(job.jobUid, event.sseId);
-        }
-
+        if (signal.aborted) return;
         applyJobEvent(event, job);
       }
-
-      if (!controller.signal.aborted) {
-        // SSE 流消耗完毕，并且不是由于中断，刷新页面和相关数据
-        await refreshAfterStream(job.sourceUid);
-        scheduleHideSyncPanel(job.sourceUid);
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        setRefKey(
-          syncErrorBySourceUid,
-          job.sourceUid,
-          getErrorMessage(error, t("sources.service.errors.streamJob")),
-        );
-        scheduleHideSyncPanel(job.sourceUid);
-      }
+    } catch {
+      // 连接中断与正常流尾都需要回查服务端状态
     } finally {
-      // 清除 job 相关残余数据
-      controllersByJobUid.delete(job.jobUid);
-      jobSourceUidByJobUid.delete(job.jobUid);
+      if (controllersByJobUid.get(job.jobUid) === controller)
+        controllersByJobUid.delete(job.jobUid);
+      if (!signal.aborted) await refresh(current);
     }
   }
 
@@ -354,50 +413,76 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
       return;
     }
 
-    showSyncPanel(job);
-
-    if (event.sourceStatus) {
-      sourceStore.patchSourceStatus(sourceUid, event.sourceStatus);
-    }
-
-    if (event.message) {
-      setRefKey(syncMessageBySourceUid, sourceUid, event.message);
-    }
-
-    if (event.error) {
-      setRefKey(
-        syncErrorBySourceUid,
-        sourceUid,
-        formatErrorWithReference(event.error, {
+    const crawl = job.jobType === "web_crawl_sync";
+    const owner = itemUid ? progressByItemUid.value[itemUid] : undefined;
+    if (!crawl) {
+      if (event.event === "item_skipped") return;
+      if (
+        event.event === "sync_complete" &&
+        job.sourceItemUids.length > 0 &&
+        event.counters?.skipped === job.sourceItemUids.length
+      )
+        notice.value = t("sources.service.jobs.skipped");
+      if (event.error)
+        notice.value = formatErrorWithReference(event.error, {
           errorId: event.errorId ?? undefined,
-        }),
-      );
+        });
+      if (
+        owner &&
+        owner.jobUid !== job.jobUid &&
+        TERMINAL_ITEM_EVENTS.has(event.event)
+      )
+        return;
+    }
+    if (event.sourceStatus)
+      sourceStore.patchSourceStatus(sourceUid, event.sourceStatus);
+    if (crawl) {
+      if (event.message) {
+        setRefKey(syncMessageBySourceUid, sourceUid, event.message);
+      }
+
+      if (event.error) {
+        setRefKey(
+          syncErrorBySourceUid,
+          sourceUid,
+          formatErrorWithReference(event.error, {
+            errorId: event.errorId ?? undefined,
+          }),
+        );
+      }
+
+      if (event.ingestStage) {
+        setRefKey(syncStageBySourceUid, sourceUid, event.ingestStage);
+      }
+
+      if (event.counters) {
+        setRefKey(syncCountersBySourceUid, sourceUid, event.counters);
+      }
+
+      if (event.syncProgress != null)
+        setSyncProgress(sourceUid, event.syncProgress);
+      if (TERMINAL_STREAM_EVENTS.has(event.event))
+        scheduleHideSyncPanel(sourceUid);
     }
 
-    if (event.ingestStage) {
-      setRefKey(syncStageBySourceUid, sourceUid, event.ingestStage);
+    const status = rawItems.value.find((item) => item.uid === itemUid)?.status;
+    if (!(status === "pause_requested" && itemStatus === "processing")) {
+      if (event.sourceItem)
+        sourceStore.patchSourceItem(sourceUid, event.sourceItem);
+      if (itemUid && itemStatus)
+        sourceStore.patchSourceItemStatus(sourceUid, itemUid, itemStatus);
     }
-
-    if (event.counters) {
-      setRefKey(syncCountersBySourceUid, sourceUid, event.counters);
-    }
-
-    if (event.sourceItem) {
-      sourceStore.patchSourceItem(sourceUid, event.sourceItem);
-    }
-
-    if (itemUid && itemStatus) {
-      sourceStore.patchSourceItemStatus(sourceUid, itemUid, itemStatus);
-    }
-
-    if (itemUid && event.itemProgress != null) {
-      // 更新 item progress 显示
-      setItemProgress(itemUid, event.itemProgress);
-    }
-
-    if (event.syncProgress != null) {
-      // 更新 sync progress 显示
-      setSyncProgress(sourceUid, event.syncProgress);
+    if (
+      !crawl &&
+      itemUid &&
+      event.event === "item_progress" &&
+      event.itemProgress != null
+    ) {
+      clearItemProgressTimer(itemUid);
+      progressByItemUid.value[itemUid] = {
+        jobUid: job.jobUid,
+        progress: event.itemProgress,
+      };
     }
 
     if (event.event === "item_deleted" && itemUid) {
@@ -411,20 +496,12 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
       return;
     }
 
-    if (itemUid && TERMINAL_ITEM_EVENTS.has(event.event)) {
-      // sse 结束
-      if (event.event === "item_completed" && event.itemProgress == null) {
-        // item 解析完成，更新 progress
-        setItemProgress(itemUid, 1);
-      }
-
-      // 设置 progress 清理计时器，避免进度条闪烁突变；
-      // 即由于立即刷新导致进度条立即移除进度条渲染
-      scheduleClearItemProgress(itemUid);
-    }
-
-    if (TERMINAL_STREAM_EVENTS.has(event.event)) {
-      scheduleHideSyncPanel(sourceUid);
+    if (
+      itemUid &&
+      owner?.jobUid === job.jobUid &&
+      TERMINAL_ITEM_EVENTS.has(event.event)
+    ) {
+      scheduleClearItemProgress(itemUid, job.jobUid);
     }
   }
 
@@ -450,11 +527,6 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     }
   }
 
-  function hideSyncPanel(sourceUid: string): void {
-    clearSyncHideTimer(sourceUid);
-    setRefKey(syncVisibleBySourceUid, sourceUid, false);
-  }
-
   function scheduleHideSyncPanel(sourceUid: string): void {
     clearSyncHideTimer(sourceUid);
 
@@ -467,18 +539,6 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     );
   }
 
-  function setItemProgress(itemUid: string, progress: number | null): void {
-    const value = normalizeProgress(progress);
-
-    if (value === null) {
-      clearItemProgress(itemUid);
-      return;
-    }
-
-    clearItemProgressTimer(itemUid);
-    setRefKey(progressByItemUid, itemUid, value);
-  }
-
   function clearItemProgress(itemUid: string): void {
     clearItemProgressTimer(itemUid);
     deleteRefKey(progressByItemUid, itemUid);
@@ -487,13 +547,14 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   /**
    * 设置 progress 清空计时器
    */
-  function scheduleClearItemProgress(itemUid: string): void {
+  function scheduleClearItemProgress(itemUid: string, jobUid: string): void {
     clearItemProgressTimer(itemUid);
 
     progressClearTimersByItemUid.set(
       itemUid,
       setTimeout(() => {
-        deleteRefKey(progressByItemUid, itemUid);
+        if (progressByItemUid.value[itemUid]?.jobUid === jobUid)
+          deleteRefKey(progressByItemUid, itemUid);
         progressClearTimersByItemUid.delete(itemUid);
       }, ITEM_PROGRESS_SETTLE_DELAY_MS),
     );
@@ -528,15 +589,11 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     }
   }
 
-  /**
-   * 刷新 source item workspace 状态
-   */
-  async function refreshAfterStream(sourceUid: string): Promise<void> {
-    await sourceStore.loadSourceWorkspace(sourceUid, { silent: true });
-    await sourceStore.loadActiveJobs();
-  }
-
   return {
+    activeJobs,
+    ingestCount,
+    notice,
+    refreshError,
     clearSourceRuntimeState,
     deleteItems,
     deleteSource,

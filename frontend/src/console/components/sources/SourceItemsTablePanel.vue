@@ -237,7 +237,9 @@ function rowProcessAction(row: SourceItemRow): string {
     return t("sources.common.actions.resume");
   }
 
-  return t("sources.common.actions.index");
+  return row.status === "completed"
+    ? t("sources.service.jobs.reindex")
+    : t("sources.common.actions.index");
 }
 </script>
 
