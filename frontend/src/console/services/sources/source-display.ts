@@ -32,6 +32,7 @@ export function sourceVisibilityLabel(
 
 export function sourceItemStatusLabel(status: SourceItemProcessStatus): string {
   const labels: Record<SourceItemProcessStatus, string> = {
+    deleting: t("sources.service.itemStatus.deleting"),
     completed: t("sources.service.itemStatus.completed"),
     failed: t("sources.service.itemStatus.failed"),
     pause_requested: t("sources.service.itemStatus.pause_requested"),
@@ -82,7 +83,11 @@ export function sourceItemStatusTone(
     return "danger";
   }
 
-  if (status === "processing" || status === "pause_requested") {
+  if (
+    status === "deleting" ||
+    status === "processing" ||
+    status === "pause_requested"
+  ) {
     return "warning";
   }
 

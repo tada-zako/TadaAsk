@@ -3,6 +3,7 @@ from pathlib import Path
 from dataclasses import dataclass
 
 from chromadb import PersistentClient, Collection as ChromaCollection
+from chromadb.errors import NotFoundError
 from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
 from numpy.typing import NDArray
 import numpy as np
@@ -116,7 +117,11 @@ class ChromaDB:
 
     def delete_data_from_collection(self, collection_name: str, ids: list[str]):
         """从集合中删除数据"""
-        collection = self._get_collection(collection_name)
+        try:
+            collection = self._get_collection(collection_name)
+        except NotFoundError:
+            # 集合已经不存在，重复清理无需重建集合
+            return
         collection.delete(ids=ids)
 
     def query_collection(

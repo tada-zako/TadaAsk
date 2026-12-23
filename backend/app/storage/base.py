@@ -84,10 +84,11 @@ class LocalFileStorage:
         file_path = self.resolve_path(key)
 
         def _delete():
-            if file_path.exists():
+            try:
                 file_path.unlink()
-                return True
-            return False
+            except FileNotFoundError:
+                return False
+            return True
 
         return await asyncio.to_thread(_delete)
 

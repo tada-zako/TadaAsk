@@ -12,7 +12,7 @@ from app.db.models import DocumentChunk, Source, SourceItem
 from app.db.schemas import SourceCreate, WebCrawlConfig
 from app.services.sources.file_upload import SourceItemUploadService
 from app.services.sources.source import SourceService
-from app.services.sources.source_item import SourceItemService
+from app.services.sources import SourceItemService, SourceItemDeletionService
 from tests.helpers import FakeVectorDatabase
 
 
@@ -118,7 +118,10 @@ async def test_file_upload_persists_each_item_and_storage_failure_prevents_datab
 
 @pytest.mark.asyncio
 async def test_source_item_rename_download_delete_and_source_cleanup(
-    db_session: AsyncSession, fake_vector_db: FakeVectorDatabase, file_storage: object
+    session_factory,
+    db_session: AsyncSession,
+    fake_vector_db: FakeVectorDatabase,
+    file_storage: object,
 ) -> None:
     source = await create_source(db_session)
     item = await create_item(db_session, source=source)
@@ -140,14 +143,19 @@ async def test_source_item_rename_download_delete_and_source_cleanup(
 
     item_service = SourceItemService(
         source_crud=SourceCRUD(db_session),
-        vector_db=fake_vector_db,
         file_storage=file_storage,  # type: ignore[arg-type]
     )
     renamed = await item_service.rename_source_item(
         source=source, source_item=item, title="renamed.txt"
     )
     download = await item_service.get_download_info(source=source, source_item=item)
-    deleted = await item_service.delete_source_item(source=source, source_item=item)
+    await db_session.commit()
+    deleted = await SourceItemDeletionService(
+        session_factory=session_factory,
+        vector_db=fake_vector_db,
+        file_storage=file_storage,
+    ).delete_source_item(source_uid=source.uid, source_item_uid=item.uid)
+    db_session.expunge(item)
 
     assert (renamed.title, renamed.filename) == ("renamed.txt", "renamed.txt")
     assert download.filename == "renamed.txt"

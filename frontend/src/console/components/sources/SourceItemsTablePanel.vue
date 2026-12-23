@@ -82,6 +82,14 @@ const renameTarget = ref<SourceItemRow | null>(null);
 const renameTitle = ref("");
 const deleteOpen = ref(false);
 const deleteTargetUids = ref<string[]>([]);
+const retryingDeletion = computed(
+  () =>
+    deleteTargetUids.value.length === 1 &&
+    props.rows.some(
+      (row) =>
+        row.uid === deleteTargetUids.value[0] && row.status === "deleting",
+    ),
+);
 
 const isWebCrawl = computed(() => props.sourceType === "web-crawl");
 const entityLabel = computed(() =>
@@ -226,6 +234,12 @@ function badgeClass(tone: SourceTone): string {
   }
 
   return "border-(--line-soft) bg-(--surface-panel-soft) text-(--text-muted)";
+}
+
+function deleteAction(row: SourceItemRow) {
+  return row.status === "deleting"
+    ? t("sources.service.retryDelete")
+    : t("sources.common.actions.delete");
 }
 
 function rowProcessAction(row: SourceItemRow): string {
@@ -509,7 +523,7 @@ function rowProcessAction(row: SourceItemRow): string {
                       type="button"
                       :aria-label="
                         t('sources.itemsTable.actionAria', {
-                          action: t('sources.common.actions.delete'),
+                          action: deleteAction(row),
                           title: row.title,
                         })
                       "
@@ -523,7 +537,7 @@ function rowProcessAction(row: SourceItemRow): string {
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent>
-                    {{ t("sources.common.actions.delete") }}
+                    {{ deleteAction(row) }}
                   </TooltipContent>
                 </Tooltip>
               </div>
@@ -576,7 +590,11 @@ function rowProcessAction(row: SourceItemRow): string {
     <AlertDialogContent>
       <AlertDialogHeader>
         <AlertDialogTitle>
-          {{ t("sources.itemsTable.deleteTitle") }}
+          {{
+            retryingDeletion
+              ? t("sources.service.retryDelete")
+              : t("sources.itemsTable.deleteTitle")
+          }}
         </AlertDialogTitle>
         <AlertDialogDescription>
           {{ t("sources.itemsTable.deleteDescription") }}
@@ -590,7 +608,11 @@ function rowProcessAction(row: SourceItemRow): string {
           class="bg-red-500 text-white hover:bg-red-500/90"
           @click="submitDelete"
         >
-          {{ t("sources.common.actions.delete") }}
+          {{
+            retryingDeletion
+              ? t("sources.service.retryDelete")
+              : t("sources.common.actions.delete")
+          }}
         </AlertDialogAction>
       </AlertDialogFooter>
     </AlertDialogContent>

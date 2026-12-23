@@ -110,9 +110,15 @@ export function toSourceItemRow(
       status === "pending" || status === "failed" || status === "completed",
     canPause: status === "processing",
     canResume: status === "paused",
-    canRename: status !== "processing" && status !== "pause_requested",
+    canRename:
+      status !== "deleting" &&
+      status !== "processing" &&
+      status !== "pause_requested",
     canDelete: status !== "processing" && status !== "pause_requested",
-    canDownload: sourceType === "local_file" && Boolean(sourceItem.storageKey),
+    canDownload:
+      status !== "deleting" &&
+      sourceType === "local_file" &&
+      Boolean(sourceItem.storageKey),
     sourceItem,
   };
 }

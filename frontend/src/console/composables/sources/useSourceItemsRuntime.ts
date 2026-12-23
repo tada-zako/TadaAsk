@@ -178,6 +178,7 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
 
   async function loadWorkspace() {
     if (page.controller.signal.aborted) page = createPage();
+    sourceStore.errorMessage = null;
     await refresh(page);
   }
 
@@ -212,10 +213,15 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
           const latest = new Map(
             rawItems.value.map((item) => [item.uid, item]),
           );
-          const items = workspace.sourceItemRows
-            .map((row) => row.sourceItem)
-            .filter((item) => before.get(item.uid) === latest.get(item.uid));
-          const changed = rawItems.value.filter(
+          const items = workspace.sourceItemRows.flatMap(
+            ({ sourceItem: item }) => {
+              const currentItem = latest.get(item.uid);
+              latest.delete(item.uid);
+              if (before.get(item.uid) === currentItem) return [item];
+              return currentItem ? [currentItem] : [];
+            },
+          );
+          const changed = [...latest.values()].filter(
             (item) => before.get(item.uid) !== item,
           );
           if (previousSource === source.value)
@@ -322,8 +328,15 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
   }
 
   async function deleteItems(itemUids: string[]): Promise<void> {
+    const current = page;
     for (const itemUid of itemUids) {
-      await sourceStore.deleteItem(options.sourceUid.value, itemUid);
+      try {
+        await sourceStore.deleteItem(current.uid, itemUid);
+      } catch {
+        await refresh(current);
+        return;
+      }
+      if (current.controller.signal.aborted) return;
       clearItemProgress(itemUid);
     }
 
@@ -481,6 +494,7 @@ export function useSourceItemsRuntime(options: SourceItemsRuntimeOptions) {
     }
 
     const status = rawItems.value.find((item) => item.uid === itemUid)?.status;
+    if (status === "deleting" && event.event !== "item_deleted") return;
     if (!(status === "pause_requested" && itemStatus === "processing")) {
       if (event.sourceItem)
         sourceStore.patchSourceItem(sourceUid, event.sourceItem);

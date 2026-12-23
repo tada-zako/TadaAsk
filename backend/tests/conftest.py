@@ -40,7 +40,7 @@ from app.rag.indexing import DocumentIndexer
 from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
 from app.rag.search import HybridSearch
 from app.services.search import RAGRetrievalService
-from app.services.sources import WebCrawlSyncService
+from app.services.sources import SourceItemDeletionService, WebCrawlSyncService
 from app.storage.base import LocalFileStorage
 from tests.helpers import (
     FakeEmbeddingProvider,
@@ -183,7 +183,13 @@ def runtime_overrides(
     crawler = WebCrawler(timeout=2.0, user_agent="TadaAsk-Test/1.0")
     html_parser = HTMLPageParser()
 
+    deletion = SourceItemDeletionService(
+        session_factory=session_factory,
+        file_storage=file_storage,
+        vector_db=fake_vector_db,
+    )
     return {
+        "source_item_deletion_service": deletion,
         "visitor_rate_limiter": VisitorRateLimiter(
             enabled=False,
             ip_project_per_minute=1,
@@ -238,7 +244,7 @@ def runtime_overrides(
             session_factory=session_factory,
             crawler=crawler,
             html_parser=html_parser,
-            vector_db=fake_vector_db,
+            deletion=deletion,
         ),
         "rag_job_manager": RAGJobManager(),
     }

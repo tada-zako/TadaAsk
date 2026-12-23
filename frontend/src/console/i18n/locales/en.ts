@@ -909,7 +909,9 @@ export const en = {
         pending: "Pending",
         processing: "Processing",
       },
+      retryDelete: "Retry deletion",
       itemStatus: {
+        deleting: "Deleting",
         completed: "Indexed",
         failed: "Failed",
         pause_requested: "Pausing",

@@ -869,7 +869,9 @@ export const zhCN: typeof en = {
         pending: "待处理",
         processing: "处理中",
       },
+      retryDelete: "重试删除",
       itemStatus: {
+        deleting: "删除中",
         completed: "已索引",
         failed: "失败",
         pause_requested: "暂停中",

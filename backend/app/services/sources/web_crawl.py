@@ -19,7 +19,7 @@ from app.db.models import Source
 from app.db.schemas import WebCrawlConfig, SourceItemInternal
 from app.services.document_codec import encode_document
 from app.crud import SourceCRUD
-from app.rag import VectorDatabase
+from app.core.exceptions import SourceItemDeleteConflictError, SourceItemMissingError
 from app.api.schemas import RAGSyncCounters, RAGSyncEvent
 from app.core.constants import (
     CrawlEntryType,
@@ -29,16 +29,11 @@ from app.core.constants import (
     SourceType,
 )
 
+from .deletion import SourceItemDeletionService
 
 # ingest runner 并发控制
 WEB_CRAWL_INDEX_MAX_CONCURRENCY = 5
 
-# 网页刷新与过期清理均保留处理中和已暂停的条目
-INDEX_BUSY_STATUSES = (
-    SourceItemProcessStatus.PROCESSING,
-    SourceItemProcessStatus.PAUSE_REQUESTED,
-    SourceItemProcessStatus.PAUSED,
-)
 CRAWL_REFRESH_STATUSES = (
     SourceItemProcessStatus.PENDING,
     SourceItemProcessStatus.FAILED,
@@ -58,7 +53,6 @@ class StaleSourceItemRef:
     id: int
     uid: str
     item_key: str
-    status: SourceItemProcessStatus
 
 
 @dataclass(frozen=True)
@@ -85,12 +79,12 @@ class WebCrawlSyncService:
         session_factory: async_sessionmaker[AsyncSession],
         crawler: WebCrawler,
         html_parser: HTMLPageParser,
-        vector_db: VectorDatabase,
+        deletion: SourceItemDeletionService,
     ):
         self.session_factory = session_factory
         self.crawler = crawler
         self.html_parser = html_parser
-        self.vector_db = vector_db
+        self.deletion = deletion
 
     async def sync_source(
         self,
@@ -393,9 +387,8 @@ class WebCrawlSyncService:
 
         if isinstance(result, FetchedPage):
             # 304 时只更新 metadata_json，不触碰/覆盖 status 字段
-            # 这里直接修改 ORM 对象，会触发 update 操作
             if existing_item is not None and result.not_modified:
-                existing_item.metadata_json = {
+                metadata_json = {
                     **(existing_item.metadata_json or {}),
                     **asdict(
                         WebPageMetadata(
@@ -406,6 +399,13 @@ class WebCrawlSyncService:
                         )
                     ),
                 }
+                await source_crud.update_crawled_item_if_idle(
+                    source_item_id=existing_item.id,
+                    source_item_uid=existing_item.uid,
+                    item_hash=existing_item.item_hash,
+                    allowed=CRAWL_REFRESH_STATUSES,
+                    values={"metadata_json": metadata_json},
+                )
             counters.skipped += 1
             return None
 
@@ -426,7 +426,7 @@ class WebCrawlSyncService:
             )
         else:
             item = existing_item
-            if item.status in INDEX_BUSY_STATUSES:
+            if item.status not in CRAWL_REFRESH_STATUSES:
                 counters.skipped += 1
                 return None
             changed = item.item_hash != result.parsed_markdown_hash
@@ -463,6 +463,7 @@ class WebCrawlSyncService:
 
             updated = await source_crud.update_crawled_item_if_idle(
                 source_item_id=item.id,
+                source_item_uid=item.uid,
                 item_hash=item.item_hash,
                 allowed=allowed,
                 values=values,
@@ -515,37 +516,24 @@ class WebCrawlSyncService:
         ).info("Pruning stale web pages")
 
         for stale_item in stale_items:
-            if stale_item.status in INDEX_BUSY_STATUSES:
-                # 忙状态，跳过
-                counters.skipped += 1
-                logger.bind(
+            try:
+                result = await self.deletion.delete_source_item(
                     source_uid=source_ref.uid,
                     source_item_uid=stale_item.uid,
-                    source_item_status=stale_item.status.value,
-                ).warning("Stale web page pruning skipped because item is busy")
+                    stale=(stale_item.id, stale_item.item_key),
+                )
+            except (SourceItemDeleteConflictError, SourceItemMissingError):
+                counters.skipped += 1
                 yield RAGSyncEvent(
                     event=RAGSyncEventType.ITEM_SKIPPED,
                     source_uid=source_ref.uid,
                     source_item_uid=stale_item.uid,
-                    source_item_status=stale_item.status,
                     ingest_stage=IngestStage.SKIPPED,
                     sync_progress=0.9,
                     counters=counters,
-                    message=(
-                        "Stale web page cleanup skipped because item is busy: "
-                        f"{stale_item.item_key}"
-                    ),
+                    message=f"Stale web page changed or busy: {stale_item.item_key}",
                 )
                 continue
-
-            try:
-                (
-                    deleted_vector_count,
-                    vector_cleanup_error_id,
-                ) = await self._delete_stale_source_item(
-                    source_ref=source_ref,
-                    stale_item=stale_item,
-                )
             except Exception as exc:
                 counters.cleanup_failed += 1
                 error_id = uuid.uuid4().hex
@@ -559,7 +547,6 @@ class WebCrawlSyncService:
                     event=RAGSyncEventType.ITEM_FAILED,
                     source_uid=source_ref.uid,
                     source_item_uid=stale_item.uid,
-                    source_item_status=stale_item.status,
                     ingest_stage=IngestStage.FAILED,
                     sync_progress=0.9,
                     counters=counters,
@@ -570,10 +557,7 @@ class WebCrawlSyncService:
                 continue
 
             counters.pruned += 1
-            if vector_cleanup_error_id:
-                counters.cleanup_failed += 1
 
-            # 传输清理操作事务
             yield RAGSyncEvent(
                 event=RAGSyncEventType.ITEM_DELETED,
                 source_uid=source_ref.uid,
@@ -583,14 +567,8 @@ class WebCrawlSyncService:
                 counters=counters,
                 message=(
                     "Pruned stale web page source item: "
-                    f"{stale_item.item_key}; removed {deleted_vector_count} vector(s)"
+                    f"{stale_item.item_key}; removed {result.deleted_vector_count} vector(s)"
                 ),
-                error=(
-                    "Stale web page vector cleanup failed"
-                    if vector_cleanup_error_id
-                    else None
-                ),
-                error_id=vector_cleanup_error_id,
             )
 
         logger.bind(
@@ -622,56 +600,9 @@ class WebCrawlSyncService:
                 id=item.id,
                 uid=item.uid,
                 item_key=item.item_key,
-                status=item.status,
             )
             for item in source_items
         ]
-
-    async def _delete_stale_source_item(
-        self,
-        *,
-        source_ref: SourceRef,
-        stale_item: StaleSourceItemRef,
-    ) -> tuple[int, str | None]:
-        """删除 stale item 的数据库记录，并尽力清理对应向量。"""
-        async with self.session_factory() as session:
-            async with session.begin():
-                source_crud = SourceCRUD(session)
-                vector_ids = list(
-                    await source_crud.list_vector_ids_by_source_item_id(
-                        source_item_id=stale_item.id
-                    )
-                )
-                # 删除数据库记录
-                deleted = await source_crud.delete_source_item_by_id(
-                    item_id=stale_item.id
-                )
-                if not deleted:
-                    raise ValueError(f"Source item not found: {stale_item.uid}")
-
-        if not vector_ids:
-            return 0, None
-
-        try:
-            # 删除向量数据库中对应的向量数据
-            await asyncio.to_thread(
-                self.vector_db.delete_data_from_collection,
-                collection_name=source_ref.collection_name,
-                ids=vector_ids,
-            )
-        except Exception as exc:
-            # DB 已删除，RAG 不会再召回该 item；
-            # 向量残留单独记录，后续增加可重试或全量重建兜底逻辑
-            error_id = uuid.uuid4().hex
-            logger.bind(
-                event="rag.web_crawl.vector_cleanup.failed",
-                error_id=error_id,
-                source_uid=source_ref.uid,
-                source_item_uid=stale_item.uid,
-            ).opt(exception=exc).warning("Stale web page vector cleanup failed")
-            return len(vector_ids), error_id
-
-        return len(vector_ids), None
 
     async def _load_previous_metadata_by_item_key(
         self, source_ref: SourceRef
