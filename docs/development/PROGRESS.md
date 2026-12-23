@@ -8,6 +8,11 @@
 2. 按 [收尾计划](PLAN.md#p36-收尾计划)精简删除服务、支持手动删除索引中条目、接入逐项失败反馈。执行[收尾验收](PLAN.md#收尾验收)和[定向检查](PLAN.md#验证与交付)。首版验收结果不能替代这次验证。
 3. 评审范围为 `main..codex/fix-rag-jobs`（A、B）和 `codex/fix-rag-jobs..codex/fix-source-item-deletion`（C）。前后端同步升级。回退前停止新删除，用新版按原 UID 处理遗留条目，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。整源竞争和跨域显式续接仍[独立评估](PLAN.md#独立评估不随-p36-实施)。评审后再设计 P4。
 
+## P3.6 收尾交付
+
+- 收尾一以 `0d520b46` 为代码基线，`a1a5d33c` 先提交用户修正的两处会话上下文和收尾文档。提取共享 wait_for_storage，简化删除错误处理，单独挂载 DELETE 并用短会话鉴权。禁用请求级 get_db 的隔离 HTTP 实验得到 200，未认证 401，跨来源和再次删除均 404。重复取消仍等线程退出并传播取消。
+- 按 [验证与交付](PLAN.md#验证与交付) 跑第三组加 test_rag_jobs.py，22 passed。test_ingestion.py 和 benchmarks/tests 共 10 passed，benchmarks.rag validate 校验 10 条。Ruff 通过。排序 OpenAPI 与基线仅 DELETE 409 描述不同，端口 8000 运行 pnpm update-api 的生成差异相同。
+
 ## P3.6 收尾核对
 
 | 项目 | 当前源码和交付边界 |

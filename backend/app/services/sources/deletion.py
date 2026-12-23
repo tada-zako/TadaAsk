@@ -1,9 +1,6 @@
 import asyncio
-from collections.abc import Coroutine
 from dataclasses import dataclass, field
-from typing import Any
 
-from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.constants import SourceItemProcessStatus as Status
@@ -15,6 +12,7 @@ from app.core.exceptions import (
 from app.crud import SourceCRUD
 from app.rag import VectorDatabase
 from app.storage import FileStorage
+from app.utils.async_tasks import wait_for_storage
 
 
 @dataclass(frozen=True)
@@ -29,24 +27,6 @@ class _DeletionTarget:
     collection_name: str
     vector_ids: list[str]
     storage_key: str | None
-
-
-async def _wait_for_cleanup[T](operation: Coroutine[Any, Any, T]) -> T:
-    # 线程中的存储操作无法中途停止，取消时仍须保留该条目的执行权
-    task = asyncio.create_task(operation)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not task.cancelled() and (error := task.exception()) is not None:
-            logger.opt(exception=error).error("Item cleanup failed during cancellation")
-        raise
 
 
 @dataclass(kw_only=True)
@@ -73,27 +53,10 @@ class SourceItemDeletionService:
         self._active.add(key)
         try:
             target = await self._claim(source_uid, source_item_uid, stale)
-            if target.vector_ids:
-                await _wait_for_cleanup(
-                    asyncio.to_thread(
-                        self.vector_db.delete_data_from_collection,
-                        collection_name=target.collection_name,
-                        ids=target.vector_ids,
-                    )
-                )
-            file_deleted = False
-            if target.storage_key:
-                try:
-                    file_deleted = await _wait_for_cleanup(
-                        self.file_storage.delete_file(key=target.storage_key)
-                    )
-                except FileNotFoundError:
-                    pass
+            file_deleted = await self._cleanup(target)
             await self._finish(source_uid, source_item_uid, target.item_id)
             return SourceItemDeleteResult(len(target.vector_ids), file_deleted)
-        except (SourceItemMissingError, SourceItemDeleteConflictError):
-            raise
-        except Exception as exc:
+        except ValueError as exc:
             raise SourceItemDeletionError("Source item deletion failed") from exc
         finally:
             self._active.remove(key)
@@ -126,6 +89,21 @@ class SourceItemDeletionService:
             return _DeletionTarget(
                 item.id, source.collection_name, list(ids), item.storage_key
             )
+
+    async def _cleanup(self, target: _DeletionTarget) -> bool:
+        if target.vector_ids:
+            await wait_for_storage(
+                asyncio.to_thread(
+                    self.vector_db.delete_data_from_collection,
+                    collection_name=target.collection_name,
+                    ids=target.vector_ids,
+                )
+            )
+        if target.storage_key:
+            return await wait_for_storage(
+                self.file_storage.delete_file(key=target.storage_key)
+            )
+        return False
 
     async def _finish(self, source_uid: str, item_uid: str, item_id: int) -> None:
         try:

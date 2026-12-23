@@ -3063,7 +3063,7 @@ export interface operations {
                     "application/json": components["schemas"]["SourceItemDeleteResponse"];
                 };
             };
-            /** @description Source item is busy */
+            /** @description Source item deletion already in progress */
             409: {
                 headers: {
                     [name: string]: unknown;

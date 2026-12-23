@@ -69,6 +69,7 @@ MAX_INGEST_SOURCE_ITEMS = 10  # 每次 ingest 的最大数据项数量
 
 
 router = APIRouter()
+deletion_router = APIRouter()
 
 
 async def _start_job(manager: RAGJobManagerDeps, **kwargs):
@@ -548,21 +549,21 @@ async def get_source_item_download(
     return RedirectResponse(url=download_info.target, status_code=307)
 
 
-@router.delete(
+@deletion_router.delete(
     "/{source_uid}/items/{source_item_uid}",
     response_model=SourceItemDeleteResponse,
-    responses=_conflict_response("Source item is busy"),
+    responses=_conflict_response("Source item deletion already in progress"),
 )
 async def delete_source_item(
-    source: ValidSourceDeps,
-    source_item: Annotated[SourceItem, Depends(valid_source_item_from_path)],
+    source_uid: Annotated[str, FastAPIPath(..., description="Source UID")],
+    source_item_uid: Annotated[str, FastAPIPath(..., description="数据项 UID")],
     deletion: SourceItemDeletionServiceDeps,
 ):
     """删除 source item，并清理对应的向量与文件对象"""
     try:
         result = await deletion.delete_source_item(
-            source_uid=source.uid,
-            source_item_uid=source_item.uid,
+            source_uid=source_uid,
+            source_item_uid=source_item_uid,
         )
     except SourceItemMissingError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -573,8 +574,8 @@ async def delete_source_item(
         ) from exc
 
     return SourceItemDeleteResponse(
-        source_uid=source.uid,
-        source_item_uid=source_item.uid,
+        source_uid=source_uid,
+        source_item_uid=source_item_uid,
         deleted_vector_count=result.deleted_vector_count,
         file_deleted=result.file_deleted,
     )

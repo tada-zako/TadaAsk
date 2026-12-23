@@ -29,6 +29,12 @@ router.include_router(
     dependencies=[Depends(get_current_admin)],
 )
 router.include_router(
+    source.deletion_router,
+    prefix="/source",
+    tags=["Source"],
+    dependencies=[Depends(get_current_admin_factory)],
+)
+router.include_router(
     source_sse.router,
     prefix="/source",
     tags=["Source", "SSE"],
