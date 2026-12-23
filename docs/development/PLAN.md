@@ -1,17 +1,17 @@
 # TadaAsk 后端架构升级计划
 
-**下一步实施 [P3.6 A 同源任务冲突](#a-同源任务冲突)。** 核对基线为 `main@ff08291c`（PR #21）。P1 至 P3.5 已合入，P3.6 的三项修复均未实施，P4、P5 尚未开始。[C 删除与领取竞争](#c-删除与领取竞争)已确认采用公开条目状态 `deleting`，前后端同步交付。
+**下一步实施 [P3.6 收尾计划](#p36-收尾计划)。** 本次核对 `codex/fix-source-item-deletion@0d520b46` 及工作区。P1 至 P3.5 已合入 `main@ff08291c`（PR #21）。P3.6 A、B、C 首版已在本地提交，待评审。收尾尚未实施，P4、P5 未开始。
 
-新会话先读 [AGENTS.md](../../AGENTS.md) 和本地约定，执行 `git status -sb --untracked-files=all` 与 `git log -8 --oneline --decorate`。核对下表及目标小节中的函数，跳过已交付的步骤。[PROGRESS.md](PROGRESS.md#待办与复现证据) 记录源码核对结果和历史复现证据。P3.6 下文为实施方案，验收清单尚待执行。
+新会话先读 [AGENTS.md](../../AGENTS.md) 和本地约定，执行 `git status -sb --untracked-files=all`、`git log -8 --oneline --decorate` 和 `git diff -- backend/app/services/sources/deletion.py`。保留用户在 `_claim` 和 `_finish` 手动修正的两处会话写法。先看[会话规范](#异步会话与事务规范)，再按收尾小节实施。首版的交付证据和未覆盖项见 [PROGRESS.md](PROGRESS.md)。
 
-| 阶段          | 当前源码证据                                                                                                                                                                                                                                                                                                                                                                                                                 | 交付边界                                                                                   |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| P1 配置与资源 | [open_resources](../../backend/app/resources.py) 用 `AsyncExitStack` 管理数据库与向量库，Web 和评测分别传入配置                                                                                                                                                                                                                                                                                                              | 已合入 `2e1f5dff`                                                                          |
-| P2 混合检索   | [HybridSearch.search](../../backend/app/rag/search/hybrid.py) 已由 [Chat 检索服务](../../backend/app/services/search/retrieval.py) 和评测调用                                                                                                                                                                                                                                                                                | 已合入 `d28beb24`                                                                          |
-| P3 索引构建   | [DocumentIndexer.index](../../backend/app/rag/indexing/indexer.py) 接收解析文档和目标，输出阶段与批次进度                                                                                                                                                                                                                                                                                                                    | 已合入 `ff08291c`                                                                          |
-| P3.5 业务事务 | [正文准备](../../backend/app/services/indexing/content.py)、[领取与状态转换](../../backend/app/services/indexing/lifecycle.py)、[索引编排](../../backend/app/services/indexing/source_item_indexing.py) 已分离。本地文件与网页共用[正文编解码](../../backend/app/services/document_codec.py)。[API](../../backend/app/api/deps.py) 和 [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 已分开管理会话和事务 | 已合入 `ff08291c`，含 `6865b142`、`7295c2c2`                                               |
-| P3.6 缺陷修复 | 管理器仍复用同组的任意活跃任务，队列溢出时只移除订阅者，手动删除和网页清理仍按数字 ID 删行                                                                                                                                                                                                                                                                                                                                   | 依次实施 [A](#a-同源任务冲突)、[B](#b-慢订阅者退出与恢复)，[C](#c-删除与领取竞争) 单独评审 |
-| P4、P5        | [Web 初始化](../../backend/app/main.py) 和 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍各自创建 `HybridSearch` 与 `DocumentIndexer`                                                                                                                                                                                                                                                            | [统一装配和调用方迁移](#p4-与-p5)留到 P3.6 之后                                            |
+| 阶段 | 当前源码证据 | 交付边界 |
+| --- | --- | --- |
+| P1 配置与资源 | [open_resources](../../backend/app/resources.py) 用 `AsyncExitStack` 管理数据库与向量库，Web 和评测分别传入配置 | 已合入 `2e1f5dff` |
+| P2 混合检索 | [HybridSearch.search](../../backend/app/rag/search/hybrid.py) 已由 [Chat 检索服务](../../backend/app/services/search/retrieval.py) 和评测调用 | 已合入 `d28beb24` |
+| P3 索引构建 | [DocumentIndexer.index](../../backend/app/rag/indexing/indexer.py) 接收解析文档和目标，输出阶段与批次进度 | 已合入 `ff08291c` |
+| P3.5 业务事务 | [正文准备](../../backend/app/services/indexing/content.py)、[领取与状态转换](../../backend/app/services/indexing/lifecycle.py)、[索引编排](../../backend/app/services/indexing/source_item_indexing.py) 已分离。本地文件与网页共用[正文编解码](../../backend/app/services/document_codec.py)。[API](../../backend/app/api/deps.py) 和 [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 已分开管理会话和事务 | 已合入 `ff08291c`，含 `6865b142`、`7295c2c2` |
+| P3.6 缺陷修复 | [任务管理器](../../backend/app/services/jobs/rag_job_manager.py)按条目分配任务，独立关闭慢订阅。[删除服务](../../backend/app/services/sources/deletion.py)由手动和网页清理共用 | A `eb79e745`、B `ebf97f17`、C `65dfd4f6` 已提交。待收尾 |
+| P4、P5 | [Web 初始化](../../backend/app/main.py) 和 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍各自创建 `HybridSearch` 与 `DocumentIndexer` | [统一装配和调用方迁移](#p4-与-p5)留到 P3.6 之后 |
 
 ## 关键决策及理由
 
@@ -24,21 +24,34 @@
 - **业务层控制发布。** 本地上传仅存原件，首次索引按需解析，网页抓取直接保存正文。缺失和空正文含义不同。重建时先按旧映射清向量再清片段，空文档也清旧。写入先提交 SQL 映射再写向量，失败可按映射清理。恢复复用正文并重建索引。业务层负责暂停检查点、进度、终态提交与 SSE，Chat 负责会话改写和引用快照。
 - **评测按文档验收。** `TadaAskRuntime._materialize_index` 仍经上传和索引 Service 建库。`SYNC_COMPLETE` 仅表示流程结束，完成数须等于预期且失败、暂停、跳过都为零才写 `index.json`。保留清单复用、文档映射、模型预算、断点续跑和计分口径。
 
+## 异步会话与事务规范
+
+**自行创建写会话时，外层管理会话，内层管理事务。** 适用于 API、Service、RAG 存储和评测。沿用 [get_db](../../backend/app/api/deps.py) 和 [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 的写法，等价的两层嵌套也可以。
+
+```python
+async with self.session_factory() as session, session.begin():
+    ...  # 短事务内执行数据库写入
+```
+
+- 避免 `async with self.session_factory.begin() as session`，包括 `factory.begin()` 等别名。[锁定版本](../../backend/uv.lock) SQLAlchemy 2.0.49 的 [`_AsyncSessionContextManager.__aexit__`](https://github.com/sqlalchemy/sqlalchemy/blob/rel_2_0_49/lib/sqlalchemy/ext/asyncio/session.py#L1784-L1804) 依次等待事务和会话退出。若前者在提交或回滚时抛错，后者会被跳过。分开管理可确保外层仍执行退出。不能据此断言每次都泄漏连接。
+- 只读用 `async with factory() as session`。借用调用方的会话时保留原事务归属。已有 `session.begin()` 和 `engine.begin()` 不在禁用范围内。等待 worker、解析、嵌入和外部存储操作均放在业务事务外。
+- 后端交付前在仓库根目录运行 `rg -n '\.begin\(\) as session\b' backend/app backend/benchmarks backend/tests`，逐项检查是否为会话工厂。改动会话边界时，用隔离数据库验证正常、事务体出错和提交失败三条路径，检查会话退出、连接归还、异常传播与下一阶段副作用。P3.5 的历史验证见[评审收尾结果](PROGRESS.md#p35-评审收尾结果)。
+
 ## P3.6 缺陷修复
 
-按 A、B、C 分开实施和验证。适用范围为单个应用实例、单事件循环和 SQLite。A 内按 A1 至 A5 实施，先做抓取互斥和条目去重，再开放重建、共享并发额度并接入控制台。B 复用 A 的多任务刷新流程，C 单独评审条目删除。
+以下 A、B、C 为已交付首版的设计与回归依据，适用范围为单个应用实例、单事件循环和 SQLite。A 的伪代码仅说明既有分配与刷新规则。C 的手动删除策略由[收尾计划](#p36-收尾计划)更新。
 
 | 修复项 | 处理方式 | 取舍 |
 | --- | --- | --- |
 | A 启动 | 同源抓取独占，索引和恢复并行。受理时跳过重复条目，允许主动重建 | 每次受理新建 Job，重复目标可能全部跳过。共享 5 个处理名额 |
 | B 观察 | SSE、历史缓存和服务端列表。断流后静默查询状态 | 不自动重连，保留最后已知进度，可能看不到部分中间变化 |
-| C 删除 | 已确认的 `deleting`、两次短事务和正在删除的条目集合 | 不按来源串行删除，不增加启动计数。整源并发问题单独评估 |
+| C 删除 | 手动删除可接管索引中的条目，复用 `deleting`、两次写提交和同 UID 防重入 | 请求期间保留原行，成功才移除，失败显式告知。整源并发另行评估 |
 
 ### A 同源任务冲突
 
 **条目 1 还在索引时，同一来源的条目 2 也能启动独立的索引任务。** 两次 POST 都应返回 202，各有自己的 `jobUid`、目标和事件流。有空闲名额时，条目 2 可以在条目 1 结束前完成索引。同理，`[1, 2]` 和 `[3, 4]` 应启动两个 Job。
 
-当前[三个启动入口](../../backend/app/api/admin/endpoints/source.py)都传入 `source_rag:{source_uid}`。[RAGJobManager.start_job](../../backend/app/services/jobs/rag_job_manager.py) 通过 `_active_by_group` 只记一个 UID，命中就返回旧 Job，第二个 runner 根本没有执行。[Store](../../frontend/src/console/stores/source.ts) 又按请求参数把条目 2 标成 `processing`。若对同组一律返回 409，条目 2 仍无法启动。
+修复前，[三个启动入口](../../backend/app/api/admin/endpoints/source.py)都传入 `source_rag:{source_uid}`。[RAGJobManager.start_job](../../backend/app/services/jobs/rag_job_manager.py) 通过 `_active_by_group` 只记一个 UID，命中就返回旧 Job，第二个 runner 根本没有执行。[Store](../../frontend/src/console/stores/source.ts) 又按请求参数把条目 2 标成 `processing`。若对同组一律返回 409，条目 2 仍无法启动。
 
 #### A1 同源抓取独占，索引与恢复并行
 
@@ -56,7 +69,7 @@
 
 #### A2 受理时识别重复条目，执行时按条件领取
 
-**先落实 A2，再开放 A3 的重建。** 当前数据库条件 UPDATE 能防止两个 worker 同时领取同一行。若 J2 等到 J1 失败或暂停后才尝试领取，条目可能已经重新符合条件。开放重建后，J1 成功也会出现同样的问题。
+**重复判定必须早于实际执行。** 数据库条件 UPDATE 能防止两个 worker 同时领取同一行。若 J2 等到 J1 失败或暂停后才尝试领取，条目可能已经重新符合条件。开放重建后，J1 成功也会出现同样的问题。
 
 在 [RAGJob](../../backend/app/services/jobs/rag_job_manager.py) 增加内部字段 `unfinished_item_uids: set[str] = field(default_factory=set)`，记录本 Job 负责且尚未结束的条目，含等待名额和正在处理的条目。公开的 `source_item_uids` 始终保留完整目标。活跃列表、单 Job 详情和 [SSE](../../backend/app/api/admin/endpoints/source_sse.py) 的响应结构不变。
 
@@ -91,7 +104,7 @@ async with self._lock:
     return job
 ```
 
-**端点与索引服务。** [`run_indexing` 和 `run_resume`](../../backend/app/api/admin/endpoints/source.py) 将当前未使用的参数 `_` 改为 `job`。各自在产生首个事件前算一次 `skip_uids = set(job.source_item_uids) - job.unfinished_item_uids`，只读自己的分配结果。把完整目标和 `skip_uids` 经 [`ingest_source_items` / `resume_source_items` 传到 `_run_ingest`](../../backend/app/services/indexing/source_item_indexing.py)，新增关键字参数默认空集合（不可变），保持评测及其他直接调用方式。无需把 Job 或管理器传入索引服务。
+**端点与索引服务。** [`run_indexing` 和 `run_resume`](../../backend/app/api/admin/endpoints/source.py) 接收 `job`，各自在产生首个事件前算一次 `skip_uids = set(job.source_item_uids) - job.unfinished_item_uids`，只读自己的分配结果。把完整目标和 `skip_uids` 经 [`ingest_source_items` / `resume_source_items` 传到 `_run_ingest`](../../backend/app/services/indexing/source_item_indexing.py)，新增关键字参数默认空集合（不可变），保持评测及其他直接调用方式。无需把 Job 或管理器传入索引服务。
 
 ```python
 # _run_ingest 中先按原流程发送 SYNC_START
@@ -115,19 +128,19 @@ tasks = [asyncio.create_task(worker(uid)) for uid in work]
 # 即使 tasks 为空也发送带 counters 的 SYNC_COMPLETE
 ```
 
-- 受理时跳过的条目不占名额、不调用 `claim`，事件的 `source_item_status` 留空。上面直接发出的事件只计数一次。其余条目仍由 [SourceItemLifecycle.claim](../../backend/app/services/indexing/lifecycle.py) 调用 [claim_source_item_for_ingest](../../backend/app/crud/source.py) 做条件 UPDATE 和同事务回读。未领取到的条目仍走原有带实际状态的跳过事件。
+- 受理时跳过的条目不占名额、不调用 `claim`，事件的 `source_item_status` 留空。上面直接发出的事件只计数一次。其余条目仍由 [SourceItemLifecycle.claim](../../backend/app/services/indexing/lifecycle.py) 调用 [claim_source_item_for_ingest](../../backend/app/crud/source.py) 做条件 UPDATE 和同事务回读。未领取到且仍存在的条目带实际状态跳过。收尾后，领取前已删除的条目也会跳过，状态留空。
 - 在管理器 `_emit` 现有锁内，索引或恢复收到带 UID 的 `ITEM_COMPLETED / ITEM_FAILED / ITEM_PAUSED / ITEM_SKIPPED` 时执行 `job.unfinished_item_uids.discard(event.source_item_uid)`。只改事件所属 Job，和订阅者是否在线无关。保留 `_run_job` 的终态、时间和订阅通知。结束、失败、取消的 Job 自动退出活跃查询。
 - **重复判定以管理器受理为界。** J1 负责 2，J2 请求 `[2, 3]`，J2 跳过 2 并处理 3。即使 J1 在 J2 的 runner 启动前失败，J2 仍跳过 2。J1 发出条目终态后，新请求可以单独重试、恢复或重建 2，即使 J1 的其他条目还在运行。无需时间窗口、幂等键或额外条目锁。
 
 #### A3 允许已完成条目重新索引
 
-将 [`CLAIMABLE_STATUSES`](../../backend/app/services/indexing/lifecycle.py) 扩展为 `PENDING / PAUSED / FAILED / COMPLETED`，`resume_only=True` 仍只允许 `PAUSED`。保留暂停检查点与失败处理。后续 C 的 `DELETING` 不可领取。
+[`CLAIMABLE_STATUSES`](../../backend/app/services/indexing/lifecycle.py) 已包含 `PENDING / PAUSED / FAILED / COMPLETED`，`resume_only=True` 仍只允许 `PAUSED`。保留暂停检查点与失败处理。`DELETING` 不可领取。
 
 沿用 `document/indexing` 和 [正文读取](../../backend/app/services/indexing/content.py)，有正文则复用，缺失时按原规则处理。无需重新抓取网页。[DocumentIndexer.index](../../backend/app/rag/indexing/indexer.py) 已能重新切分、按旧映射清向量和片段、分批写入新索引。领取提交后条目为 `PROCESSING`，[检索](../../backend/app/rag/storage/sqlite_search.py)暂时排除它。成功提交 `COMPLETED` 后恢复可检索，失败进入 `FAILED`，允许主动重试。此阶段不保留可供切换的旧索引版本。
 
 #### A4 共享索引并发额度
 
-当前 `_run_ingest` 每次创建容量为 5 的信号量，连续提交会使并发量随 Job 数增长。将其移到 `SourceItemIndexingService` 实例，沿用 `RAG_INGEST_MAX_CONCURRENCY = 5` 作为初始值，尚未做性能调优。
+首版将原先每个 `_run_ingest` 各自创建的信号量移到 `SourceItemIndexingService` 实例，避免并发量随 Job 数增长。沿用 `RAG_INGEST_MAX_CONCURRENCY = 5` 作为初始值，尚未做性能调优。
 
 ```python
 # SourceItemIndexingService 的 dataclass 字段
@@ -146,9 +159,9 @@ _semaphore: asyncio.Semaphore = field(
 [Store](../../frontend/src/console/stores/source.ts) 已按来源保存数组，`upsertActiveJob` 按 `jobUid` 合并。[Runtime](../../frontend/src/console/composables/sources/useSourceItemsRuntime.ts) 的 `connectActiveJobs` 会遍历数组，`controllersByJobUid` 已支持多条流。保留这些能力。
 
 - **受理与展示。** 202 后 Store 仅登记返回的 Job，移除三个启动动作对来源和两处对条目的 `processing` 预写。Runtime 移除索引、恢复提交前的进度清零，只对新 UID 调用 `connectJob`，保留已有流。[详情页](../../frontend/src/console/views/sources/SourceItemsView.vue)显示当前来源活跃的索引与恢复任务数及各行进度。条目状态来自事件、暂停回执和列表，保留 `pauseItems` 的晚到回执保护。
-- **操作权限。** 保留请求期间的 `isMutating`。Runtime 的 `rows` 仅在抓取活跃时额外关闭[行权限](../../frontend/src/console/services/sources/source-mappers.ts)中的 `canIndex`、`canResume`。批量索引仍筛选 `canIndex`。公开目标包含已结束和跳过的条目，不用它锁行。[表格](../../frontend/src/console/components/sources/SourceItemsTablePanel.vue)保留 completed 的索引资格，`rowProcessAction` 对该状态返回“重新索引”，同步工具提示和无障碍标签。[工具栏](../../frontend/src/console/components/sources/SourceItemsToolbar.vue)在当前来源有任一活跃 Job 时额外禁用抓取。保留暂停和本地上传。
-- **进度归属。** `applyJobEvent(event, job)` 只让抓取流更新或隐藏网页同步面板。索引与恢复收到真实 `item_progress` 后按行保存 `progressByItemUid[uid] = { jobUid, progress }`，新进度接管该行并取消旧清理计时器。保存事件原值，交给 `toSourceItemRow` [换算百分比](../../frontend/src/console/lib/normalize.ts)一次，避免 `0.01 → 1 → 100`。终态和延时清理须核对所属 UID。流结束时按 B 校正，不立即清空进度。历史进度不得将已确认的 `pause_requested` 或后续 C 的 `deleting` 改回 `processing`。
-- **跳过反馈。** 索引和恢复的 `item_skipped` 在通用状态写入与终态清理前单独处理，不能覆盖另一 Job 的状态或进度。收到 `sync_complete` 时若 `job.sourceItemUids.length > 0` 且 `counters.skipped === job.sourceItemUids.length`，显示“本次所有条目均已跳过”。其余情况按实际条目结果展示。仅收到 202 或看到 Job 结束均不能推断所有条目索引成功。
+- **操作权限。** 保留启动请求期间的 `isMutating`。条目删除按收尾方案单独处理。Runtime 的 `rows` 仅在抓取活跃时额外关闭[行权限](../../frontend/src/console/services/sources/source-mappers.ts)中的 `canIndex`、`canResume`。批量索引仍筛选 `canIndex`。公开目标包含已结束和跳过的条目，不用它锁行。[表格](../../frontend/src/console/components/sources/SourceItemsTablePanel.vue)保留 completed 的索引资格，`rowProcessAction` 对该状态返回“重新索引”，同步工具提示和无障碍标签。[工具栏](../../frontend/src/console/components/sources/SourceItemsToolbar.vue)在当前来源有任一活跃 Job 时额外禁用抓取。保留暂停和本地上传。
+- **进度归属。** `applyJobEvent(event, job)` 只让抓取流更新或隐藏网页同步面板。索引与恢复收到真实 `item_progress` 后按行保存 `progressByItemUid[uid] = { jobUid, progress }`，新进度接管该行并取消旧清理计时器。保存事件原值，交给 `toSourceItemRow` [换算百分比](../../frontend/src/console/lib/normalize.ts)一次，避免 `0.01 → 1 → 100`。终态和延时清理须核对所属 UID。流结束时按 B 校正，不立即清空进度。历史进度不得将已确认的 `pause_requested` 或 `deleting` 改回 `processing`。
+- **跳过反馈。** 索引和恢复的 `item_skipped` 在通用状态写入与终态清理前单独处理，不能覆盖另一 Job 的状态或进度。收到 `sync_complete` 时若 `job.sourceItemUids.length > 0` 且 `counters.skipped === job.sourceItemUids.length`，显示“本次所有条目均已跳过”。目标均在删除、已是 deleting 或已删除时省略该提示。其余情况按实际条目结果展示。仅收到 202 或看到 Job 结束均不能推断所有条目索引成功。
 
 **启动冲突。** [请求层](../../frontend/src/console/services/sources/source-jobs.ts) 在 `unwrapApiData` 前检查三个启动 POST 的 `response.status === 409`，把 `detail` 与请求动作交给页面。按下表显示文案，再回查实际任务，不根据稍后的活跃列表反推原因。提示保留在页面，避免 Store 刷新清空。补齐[中文](../../frontend/src/console/i18n/locales/zh-CN.ts)与[英文](../../frontend/src/console/i18n/locales/en.ts)文案。
 
@@ -159,13 +172,13 @@ _semaphore: asyncio.Semaphore = field(
 | 恢复 | `source_crawl_active` | 当前来源正在抓取网页，请等待抓取结束后再恢复索引。 |
 | 抓取 | `source_crawl_active` | 当前来源已有抓取任务正在运行，无需重复启动。 |
 
-POST 响应丢失时提示启动结果未确认并回查。启动冲突和结果不明均不自动重发。删除等其他端点的 409 沿用原处理。
+POST 响应丢失时提示启动结果未确认并回查。启动冲突和结果不明均不自动重发。条目删除的 409 见[收尾计划](#p36-收尾计划)。
 
 #### A 与 B 共用的刷新规则
 
 进入来源、手动刷新、启动冲突或结果不明、流尾或异常、B 的定时查询都走同一流程。先查 `GET /admin/source/jobs/active`，再取[当前工作区](../../frontend/src/console/services/sources/source-actions.ts)。现有 Store 的 `loadActiveJobs` 和 `loadSourceWorkspace` 会直接覆盖缓存。将这条刷新路径的取数和写入分开，先取得两份结果，确认本轮有效后再同步写入。
 
-每次进入来源时，为当前页创建一个 `AbortController`，固定本次的 `sourceUid` 和 `signal`。用初始均为 false 的 `refreshing` 和 `refreshPending` 合并刷新。各 Job 保留各自的流控制器。以下 Runtime 伪代码直接调用请求层取数，`applySnapshot` 表示下文的 Store 写入及订阅处理。
+每次进入来源时，为当前页创建一个 `AbortController`，固定本次的 `sourceUid` 和 `signal`。用初始均为 false 的 `refreshing` 和 `refreshPending` 合并刷新，对应当前实现的 `current.refreshing` 和 `current.pending`。各 Job 保留各自的流控制器。以下 Runtime 伪代码直接调用请求层取数，`applySnapshot` 表示下文的 Store 写入及订阅处理。
 
 ```typescript
 async function refreshAfterStream() {
@@ -209,9 +222,13 @@ async function refreshAfterStream() {
 
 ### B 慢订阅者退出与恢复
 
-慢端消费第 1 条后停读，2–101 填满队列。第 102 条触发 `_emit` 移除订阅，任务结束时再也通知不到它。慢端读完 101 后会卡在 `queue.get()`。刚好满载时正常结束，现有 `_put_finish_signal` 还会挤掉队首。
+修复前，慢端消费第 1 条后停读，2–101 填满队列。第 102 条触发 `_emit` 移除订阅，任务结束时再也通知不到它。慢端读完 101 后会卡在 `queue.get()`。刚好满载时正常结束，旧版 `_put_finish_signal` 还会挤掉队首。
 
 #### 后端直接关闭队列
+
+**收尾决定保留 B。** [索引服务](../../backend/app/services/indexing/source_item_indexing.py)在 `_run_ingest` 中创建的 `queue` 是一个 Job 内部汇总 worker 事件和 `WorkerDone` 的无界队列。对外广播时，[管理器](../../backend/app/services/jobs/rag_job_manager.py)为每个 Job 保留一份最近 500 条的历史，每次 `subscribe` 再为该订阅创建独立的 100 条实时队列。满载只说明该订阅落后，不能据此判断网络已断开。
+
+按 Job 统一给事件编号能让同一批的不同条目共享一条流。不同 UID 的进度不能互相替代，`ITEM_FAILED` 的错误编号、`ITEM_DELETED` 和 `ITEM_SKIPPED` 也不能被下一条进度覆盖。若挤掉队首再继续发送，客户端可能在同一连接内从 1 跳到 3，丢失 2 的失败信息，且不会触发流尾回查。保留已入队事件的顺序，溢出时结束这一条订阅。只允许继续读取已入队部分，历史有上限，回查能校正当前状态，不能还原每条遗漏的事件。只有业务只关心最新快照时才适合丢旧值。现阶段不拆分条目流，也不增加按 UID 合并进度的逻辑。
 
 [后端最低版本](../../backend/pyproject.toml)已是 Python 3.13。[asyncio.Queue.shutdown()](https://docs.python.org/3.13/library/asyncio-queue.html#asyncio.Queue.shutdown) 默认允许读完积压事件，关闭后的队列一旦为空，读取会抛出 `asyncio.QueueShutDown`。保留 100 条实时容量和 500 条历史缓存，移除 `None` 哨兵和强制腾位逻辑，无需额外槽位。
 
@@ -244,50 +261,154 @@ async function refreshAfterStream() {
 
 ### C 删除与领取竞争
 
-[手动删除](../../backend/app/services/sources/source_item.py)检查旧 ORM 状态后就删向量，worker 可能在两步之间领取成功。[过期网页清理](../../backend/app/services/sources/web_crawl.py)先按 ID 删行再清向量，领取也能抢先，且外部清理失败后已丢失映射。两条路径都必须在任何外部副作用前取得条目删除权。
+首版修复了两个入口先检查再清理的竞争。[手动 DELETE](../../backend/app/api/admin/endpoints/source.py) 和 [URL_LIST 过期网页清理](../../backend/app/services/sources/web_crawl.py) 共用 [SourceItemDeletionService](../../backend/app/services/sources/deletion.py)。`65dfd4f6` 仍拒绝删除已领取的条目，并在取得删除权时就读取向量 ID。**下表及验收写的是收尾后的目标**，具体实施顺序见[收尾计划](#p36-收尾计划)。
 
-#### 保留的最小机制
-
-- **数据库决定谁可以操作条目。** 已确认在 [SourceItemProcessStatus](../../backend/app/core/constants.py) 增加 `DELETING = "deleting"`。条件更新与[索引领取](../../backend/app/services/indexing/lifecycle.py)竞争同一行。现有领取白名单及[检索详情](../../backend/app/rag/storage/sqlite_search.py)的 COMPLETED 过滤自然排除该状态。进程重启后仍能识别未完成的删除。
-- **两个提交点分隔外部清理。** 第一次提交让删除权生效，最后一次提交才释放条目 ID 并级联删除映射。单个长事务会跨文件和向量 I/O 持有 SQLite 写锁，回滚也无法恢复已删对象。[向量 ID](../../backend/app/rag/indexing/indexer.py) 依赖条目数字 ID 和分块序号，提前删行还会产生 ID 复用风险。
-- **只防止同一条目的重入。** DELETING 无法区分“仍在执行”和“上次中断”。共享删除服务内部用 `set[tuple[str, str]]` 保存正在清理的 `(source_uid, item_uid)`。在首次等待前同步检查并登记，退出时 `finally` 移除。取消时参照 `_run_vector_write`，等待已启动的外部操作退出再释放。删除 X 不阻止删除同来源的 Y。
+| 取得删除权时的情况 | 手动 DELETE | 自动清理，仅 URL_LIST 过期候选 |
+| --- | --- | --- |
+| PENDING、FAILED、COMPLETED | 允许 | 允许，额外核对候选 ID 和 `item_key` |
+| PAUSED | 允许 | 跳过 |
+| PROCESSING、PAUSE_REQUESTED | 允许，先提交 DELETING，等本条目停写 | 跳过 |
+| 同一条目正在执行删除 | 409 | 跳过 |
+| DELETING 且当前无人执行 | 按原 UID 重试，仍需等本条目停写 | 跳过，留给手动重试 |
+| 缺失或来源不符 | 404 | 跳过 |
 
 #### 两个入口共用一个删除流程
 
-在 `backend/app/services/sources/` 提供按 UID 删除的 `SourceItemDeletionService`。由 [main.py](../../backend/app/main.py) 用会话工厂、文件存储、向量库创建一个实例，经 [api/deps.py](../../backend/app/api/deps.py) 和 `WebCrawlSyncService` 共用，同步[测试装配](../../backend/tests/conftest.py)。端点保留鉴权，[SourceCRUD](../../backend/app/crud/source.py) 的条件写入使用独立业务会话。替换手动和自动两处 `delete_source_item_by_id` 调用。
-
-| 取得删除权时的情况                             | 手动 DELETE   | 自动清理，仅 URL_LIST 过期候选      |
-| ---------------------------------------------- | ------------- | ----------------------------------- |
-| PENDING、FAILED、COMPLETED                     | 允许          | 允许，额外核对候选 ID 和 `item_key` |
-| PAUSED                                         | 允许          | 跳过                                |
-| PROCESSING、PAUSE_REQUESTED 或同一条目正在清理 | 409           | 跳过                                |
-| DELETING 且当前无人执行                        | 按原 UID 重试 | 跳过，留给手动重试                  |
-| 缺失或来源不符                                 | 404           | 跳过                                |
-
-1. **取得删除权。** 参照 `claim_source_item_for_ingest`，以来源 UID、条目 UID 和允许状态做一次条件 UPDATE，写入 DELETING。命中一行后同事务读取条目 ID、集合名、向量 ID 和文件 key。未命中则按 UID 重读并按表处理。只有手动重试可以复用已提交的删除意图，仍须重新读取映射。事务成功退出后才继续。
+1. **取得删除权。** 用独立短事务按来源 UID、条目 UID 和上表条件写入 [DELETING](../../backend/app/core/constants.py)。提交后，普通索引和恢复均无法领取，[检索详情](../../backend/app/rag/storage/sqlite_search.py)只接受 COMPLETED。等该 UID 的在途索引退出后再开只读会话，读取条目 ID、集合名、最新向量 ID 和文件 key，随即关闭会话。
 2. **清理外部对象。** 在事务外按映射删向量，再按 key 删文件。明确已缺失的对象视为已清理，其他错误不得吞掉。保留 `deletedVectorCount` 为映射 ID 数，`fileDeleted` 仅当本次确实删除文件时为 true。
 3. **完成删除。** 新事务按来源、条目 ID、UID、DELETING 条件 DELETE，命中一行并提交后返回成功。未命中时按下表最后一行查证。[外键](../../backend/app/db/models.py)级联清理正文和片段，[FTS 触发器](../../backend/app/db/fts.py)清理全文索引。
 
 #### 失败、重试与反馈
 
-| 结果                             | 手动请求                                                                                                                                    | 网页清理                     |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| 首次提交报错                     | 500，不启动外部清理。刷新后若已为 deleting，可手动重试                                                                                      | 失败                         |
-| 外部清理失败或最终事务明确回滚   | 500，保留 DELETING 和映射，不恢复 COMPLETED                                                                                                 | 失败                         |
+| 结果 | 手动请求 | 网页清理 |
+| --- | --- | --- |
+| 首次提交报错 | 500，不启动外部清理。刷新后若已为 deleting，可手动重试 | 失败 |
+| 外部清理失败或最终事务明确回滚 | 500，保留 DELETING 和映射，不恢复 COMPLETED | 失败 |
 | 外部清理已成功，最终提交结果不明 | 用新会话按原 UID 查证。确认条目已不存在则按本次清理结果返回 200。仍为 DELETING 则返回 500，可重试。其他状态或查证失败均返回 500，不追加写入 | 按同一查证结果报告成功或失败 |
 
-新发起的 DELETE 找不到条目仍返回 404。存储异常转为领域异常，避免被全局 `ValueError` 处理器误报为 400，沿用[统一 500 响应](../../backend/app/core/request_logging.py)。自动清理成功才计 `pruned` 并发送 `ITEM_DELETED`，跳过计 `skipped` 并发送 `ITEM_SKIPPED`，失败计 `cleanup_failed` 并发送带 `error_id` 的 `ITEM_FAILED`。不确定的状态留空，继续处理下一项。
+新发起的 DELETE 找不到条目仍返回 404。存储抛出的 `ValueError` 转为领域异常，避免被全局处理器误报为 400，沿用[统一 500 响应](../../backend/app/core/request_logging.py)。自动清理成功才计 `pruned` 并发送 `ITEM_DELETED`，跳过计 `skipped` 并发送 `ITEM_SKIPPED`，失败计 `cleanup_failed` 并发送带 `error_id` 的 `ITEM_FAILED`。不确定的状态留空，继续处理下一项。
 
 #### 删除期间的读写边界
 
-- [网页刷新](../../backend/app/services/sources/web_crawl.py)按来源和 `item_key` 找到 DELETING 时，304、相同正文、变化正文均跳过，不改元数据、不写正文、不新建。304 当前直接修改 ORM，改为条件更新。所有更新在写入时复核 UID 和允许状态，避免读后被删除抢先。原行彻底删除后，后续抓取可按原规则创建新条目。
-- [条目端点](../../backend/app/api/admin/endpoints/source.py)对 deleting 拒绝重命名和新下载，返回 409。重命名须在写入条件排除该状态。普通索引领取失败走原跳过逻辑，恢复和暂停保留原规则。[展示](../../frontend/src/console/services/sources/source-display.ts)和[操作权限](../../frontend/src/console/services/sources/source-mappers.ts)补齐中英文“删除中”和“重试删除”，只允许重试原 DELETE。失败后回查，确认删除后才移除行。
-- **升级与回退。** 基线在内存 SQLite 用 Alembic 迁移至 `9c334119d1f9` 和 ORM 建表均得到 `VARCHAR(15)`，无枚举 CHECK。预计无需改表。数据库存 `DELETING`，API 返回 `deleting`。前后端同步升级。旧 ORM 读取新值会抛 `LookupError`，回退前停止新删除，用新版处理遗留记录，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。
+- [网页刷新](../../backend/app/services/sources/web_crawl.py)按来源和 `item_key` 找到 DELETING 时，304、相同正文、变化正文均跳过，不改元数据、不写正文、不新建。保留写入时的 UID 和状态条件。原行彻底删除后，后续抓取可按原规则创建新条目。
+- [条目端点](../../backend/app/api/admin/endpoints/source.py)对 deleting 拒绝重命名和新下载，返回 409。暂停不能改写 DELETING，恢复仍只接受 PAUSED。列表保留未清理完的条目，支持按 UID 重试。控制台的即时反馈和失败处理见[删除反馈](#收尾三-控制台删除反馈)。
+- **升级与回退。** 基线在内存 SQLite 用 Alembic 迁移至 `9c334119d1f9` 和 ORM 建表均得到 `VARCHAR(15)`，无枚举 CHECK。首版无需改表，收尾不改枚举。数据库存 `DELETING`，API 返回 `deleting`。前后端同步升级。旧 ORM 读取新值会抛 `LookupError`，回退前停止新删除，用新版处理遗留记录，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。
 
 #### C 验收
 
-- 开启外键和 FTS，用隔离 SQLite 文件和两个会话控制先后次序。领取先提交时，手动 409、自动跳过，删除方无外部调用。删除先提交时，另一方无法领取，条目不能被检索或网页刷新。
-- 核对暂停条目、同 UID 重入、同来源不同 UID 并发及三种网页响应。分别模拟首次提交失败、部分删向量、文件失败、取消和最终提交结果不明。验证响应、事件、计数、原 UID 重试及清理结果，不误删新条目。
+- 开启外键和 FTS，用隔离 SQLite 文件和两个会话控制先后次序。领取先提交，手动删除仍能生效，自动清理仍跳过。删除先提交，后续领取、发布和网页刷新不能成功。
+- 沿用首版的同 UID 重入、跨 UID 并行、三种网页响应、提交失败、存储失败、取消、原 UID 重试及回退检查。新增的竞争时序和失败展示按[收尾验收](#收尾验收)核对。
+
+## P3.6 收尾计划
+
+**目标是用户能直接删除索引中的条目，并能看见任何删除失败。** A 的同源并发、抓取互斥、5 个索引名额及 [B 的独立队列和静默回查](#后端直接关闭队列)维持现状。按下面三步修改 C。继续使用单实例、单事件循环和现有 `DELETING`，不新增状态、删除 Job、后台重试或数据库表。
+
+### 收尾一 精简删除服务
+
+[deletion.py](../../backend/app/services/sources/deletion.py) 中值得合并的是两份取消等待逻辑、重复的缺失处理和宽泛的异常包装。保留两次写提交、同 UID 防重入和最终提交查证。文件或向量删除无法随 SQL 回滚，提前释放行还可能让新条目复用数字 ID，而 [向量 ID](../../backend/app/rag/indexing/indexer.py)取决于数字 ID 和分块序号。
+
+- **统一外部操作的取消处理。** 将 `_wait_for_cleanup` 和 [`_run_vector_write`](../../backend/app/rag/indexing/indexer.py) 中重复的任务等待部分提取到 `backend/app/utils/async_tasks.py` 的一个小函数 `wait_for_storage(operation)`。入参为协程，返回原结果。向量增删传入 `asyncio.to_thread(...)`，文件删除传入 `delete_file(...)`。沿用一次建任务和 `shield`，外层取消时等同一个操作结束，取出并记录内部异常后继续传播取消。移除两份私有循环，RAG 不导入业务服务。
+- **简化错误路径。** [LocalFileStorage.delete_file](../../backend/app/storage/base.py) 已在文件缺失时返回 false，[Chroma](../../backend/app/rag/chromadb.py) 已处理集合缺失。将缺失返回 false 写清在 `FileStorage` 契约中，去掉服务层重复的文件缺失捕获。删除入口只需将可能被误报 400 的 `ValueError` 转为 `SourceItemDeletionError`，去掉先捕获再原样抛出的分支和对所有异常的二次包装。保留 404、409 与统一 500 的映射。
+- **缩小查证范围。** 仅 `_finish` 处理最终条件 DELETE 未命中或最终事务异常。按[失败表](#失败重试与反馈)新开只读会话核对原 UID，查证失败保留异常。首次提交或外部清理失败立即上抛，不做补偿写入。网页清理继续由调用方映射事件和计数。
+- **避免请求会话占用连接。** 当前[普通来源路由](../../backend/app/api/admin/router.py)的鉴权和 `ValidSourceDeps`、`valid_source_item_from_path` 都经请求级 `get_db`。若 DELETE 等待索引，它们会一起持有会话。仅把该 DELETE 放到 [source.py](../../backend/app/api/admin/endpoints/source.py) 的独立 `APIRouter`，在原 `/source` 前缀和标签下挂载，沿用已有的短会话 [get_current_admin_factory](../../backend/app/api/admin/endpoints/auth.py) 鉴权。移除原路由登记及该接口的两次 ORM 预读，直接传两个路径 UID。由下文的条件 UPDATE 校验归属，保留缺失或跨来源 404。保持路径、方法、响应字段和认证要求，409 描述改为同一条目已有删除在执行。
+
+### 收尾二 手动删除优先于索引
+
+**先提交 DELETING，再等这一条停写，最后读取清理清单。** [DocumentIndexer.index](../../backend/app/rag/indexing/indexer.py) 在清旧和每批开始前检查状态。`_write_batch` 内还要等待嵌入、提交 SQL 片段、写入向量。若只放开删除白名单，删除方可能漏读最后一批 ID，或在向量写入前就删掉映射。只多查一次状态也无法阻止已启动的线程继续写入。
+
+**索引侧只增加一个等待点。** 在 [SourceItemIndexingService](../../backend/app/services/indexing/source_item_indexing.py) 实例上保存 `_running: dict[str, asyncio.Event]`，用 `field(default_factory=dict, init=False, repr=False, compare=False)` 创建。条目 UID 全局唯一，Web 的 A2 已确保一个 UID 同时至多有一个负责执行的 worker。等待信号量的条目尚未写入，无需登记。登记必须早于 `claim` 的第一次等待，避免领取提交与登记之间留空。
+
+```python
+# _run_ingest 内的 worker，保留原日志上下文和事件队列
+async with self._semaphore:
+    done = self._running[uid] = asyncio.Event()
+    try:
+        async for event in self._process_single_document(...):
+            await queue.put(event)
+    finally:
+        self._running.pop(uid)
+        done.set()
+        await queue.put(WorkerDone(source_item_uid=uid))
+
+# SourceItemIndexingService 上的方法
+async def wait_for_item(self, uid: str) -> None:
+    if (done := self._running.get(uid)) is not None:
+        await done.wait()
+```
+
+在 [main.py](../../backend/app/main.py) 和 [测试装配](../../backend/tests/conftest.py) 先建索引服务，再把同一实例的 `wait_for_item` 作为必传回调注入删除服务。手动和网页清理继续共用一个删除服务。删除请求取消只停止自己的等待。无需取消整个 Job，也无需等待其他条目、事件广播或 SSE 消费。没有本地 worker 时直接继续，包括重启遗留的处理中条目。
+
+**删除侧用一个入口串起顺序。** [SourceCRUD](../../backend/app/crud/source.py) 继续负责条件 SQL。把原 `_claim` 拆成只写状态的 `_mark_deleting` 和停写后才调用的只读 `_load_target`。保留 `_DeletionTarget` 作为一次性清理清单和 `SourceItemDeleteResult` 作为返回结果。不要把 ORM 对象带出会话。
+
+```python
+key = (source_uid, source_item_uid)
+if key in self._active:
+    raise SourceItemDeleteConflictError("Source item deletion already in progress")
+self._active.add(key)
+try:
+    await self._mark_deleting(*key, stale=stale)
+    await self.wait_for_item(source_item_uid)
+    target = await self._load_target(*key)
+    # 有映射才删向量，有文件 key 才删文件，均用 wait_for_storage
+    file_deleted = await self._cleanup(target)
+    await self._finish(*key, target.item_id)
+    return SourceItemDeleteResult(len(target.vector_ids), file_deleted)
+except ValueError as exc:
+    raise SourceItemDeletionError("Source item deletion failed") from exc
+finally:
+    self._active.remove(key)
+```
+
+1. `_mark_deleting` 用[规范写法](#异步会话与事务规范)调用 `claim_source_item_for_deletion`。手动允许现有全部条目状态，含暂停请求和原 UID 重试，未命中报 `SourceItemMissingError`。自动仍只允许 PENDING、FAILED、COMPLETED，保留 `stale=(id, item_key)` 条件，未命中按冲突跳过。只有成功提交才进入等待。复用 `_active` 从进入到退出保护同一条目。
+2. [生命周期](../../backend/app/services/indexing/lifecycle.py) 的 `checkpoint` 发现 DELETING 已会抛 `IngestClaimConflictError`。沿用 `ITEM_SKIPPED`，不转 PAUSED、FAILED、COMPLETED。允许已进入的批次结束，不再启动下一批。保留 [正文写入](../../backend/app/services/indexing/content.py)和终态的条件更新。若完成先提交，保留已发生的完成事件，随后按已完成条目删除。索引事件不能宣告删除成功。
+3. 已通过入口校验的排队条目可能在领取前已被删行。仅将 `claim` 中查不到目标的分支改为返回 `None`，由 `_process_single_document` 发一次无状态的 `ITEM_SKIPPED`，消息说明领取前条目已不存在。扩展 `_skipped_event` 区分缺失和实际状态。入口校验缺失仍是 404，领取后意外丢行和真正的解析、存储错误仍走原失败路径。每项只计一次，保留 `WorkerDone` 和管理器释放 `unfinished_item_uids` 的逻辑。
+4. `_load_target` 用新会话调用 `get_source_and_item_by_uid` 和 `list_vector_ids_by_source_item_id`，只接受原来源下的 DELETING 行。读完即关闭。清理顺序和最终条件 DELETE 见 [C 的共用流程](#两个入口共用一个删除流程)。重试也从头按 UID 走同一路径，不能复用上次清单。
+
+### 收尾三 控制台删除反馈
+
+**用户确认后保留原行，等待期间显示“删除中”，删除成功后才移除。** 继续使用同步 DELETE 和现有 [SourceItemDeleteResponse](../../backend/app/api/schemas.py)。请求可以等到该条目当前批次结束。只要请求还在进行，就不显示成功，也不让用户再次操作该行。
+
+| 场景 | 显示与操作 |
+| --- | --- |
+| 确认删除，正在等待响应 | 保留名称和原行，状态显示“删除中”，索引列显示“—”。禁用该行操作，其他行仍可操作 |
+| 返回 200 | 移除该行，清理选择、临时进度和本条删除记录。批量操作逐条生效 |
+| 删除失败 | 保留该行，立即显示条目名、失败原因和可用的错误编号，回查实际状态。首次提交失败按原业务状态展示，清理失败后若为 `deleting`，显示“删除未完成”，只允许“重试删除” |
+| 409 同一条目已有删除在执行 | 提示该条目正在删除，提供刷新。避免误报索引冲突或自动重发 |
+| 404 目标不存在或不属于该来源 | 告知未找到该条目，回查同步列表，不把本次请求记为成功 |
+| 网络超时或响应丢失 | 明示“条目『名称』的删除结果未确认”，保留刷新入口。回查也失败时同时展示查询错误。未确认前不自动重试 |
+
+**不增加 `DELETE_REQUESTED`。** 后端已用 DELETING 表示删除权生效，等待本条目停写和执行清理期间采用相同的读写限制。客户端只需知道自己的 DELETE 是否在途。页面重载后若只看到持久化的 deleting，无法仅凭该值判断清理在执行还是已中断，显示“删除未完成”并提供原 UID 重试。并发重试由已有的 409 处理。
+
+1. [行权限](../../frontend/src/console/services/sources/source-mappers.ts)放开 processing 和 pause_requested 的删除。[表格](../../frontend/src/console/components/sources/SourceItemsTablePanel.vue)单条和批量入口共用原确认框，说明将停止所选条目的索引并清理文件和索引数据。无需先暂停。
+2. [Store](../../frontend/src/console/stores/source.ts) 的 `deleteItem` 脱离全页 `withMutation`。按 UID 保存本次操作的 `{ sourceUid, title, error? }`，无错误时表示本页已确认且尚未取得结果。确认时登记目标，批量沿用逐条 DELETE，某项失败仍继续处理其他已确认项。切换来源不取消已经确认的删除，结果只更新原来源。
+3. [Runtime](../../frontend/src/console/composables/sources/useSourceItemsRuntime.ts) 在 `rows` 计算时应用下列显示规则，保留原实体和真实状态。清除该 UID 的勾选、索引进度和延时器，行操作与批量操作都排除在途目标。表格在渲染百分比、“就绪”或“尚未索引”之前先处理删除行。
+
+```typescript
+// 只修改展示行，保留 Store 中的 SourceItemRead
+const deletion = deletionByItemUid[item.uid]
+if (deletion && !deletion.error) {
+  return {
+    ...row, status: "deleting", statusLabel: t("sources.service.itemStatus.deleting"),
+    statusTone: "warning", progress: null, showProgress: false,
+    canIndex: false, canPause: false, canResume: false,
+    canRename: false, canDelete: false, canDownload: false,
+  }
+}
+// 没有本地在途请求时，服务端的 deleting 行按“删除未完成”展示
+```
+
+4. **只在成功时主动移除。** 200 后调用 `removeSourceItemFromState`。出错时写入该 UID 的错误并调用 `refresh(current)`。复用 `current.pending` 使在途旧查询失效。合并工作区时保留仍在等响应的行，即使 GET 已先查不到它。列表只查前 100 条，缺席本身不能证明 DELETE 成功。失败时保留原行及提示，回查有实际状态就使用它，不把旧快照强行改回 processing。对已确认不存在的目标按最新查询同步列表。
+5. **隔离迟到事件。** `applyJobEvent` 保留 Job 级事件和真实业务错误。忽略针对正在删除、已是 deleting 或已移除条目的旧索引进度和状态补丁。暂停回执、流尾校正也不能覆盖“删除中”。仅在仍有未被删除操作接管的目标时展示全部跳过提示。其他条目继续消费 SSE，不取消同批 Job，不改事件计数。
+6. **明确报告失败。** [请求层](../../frontend/src/console/services/sources/source-actions.ts)解包前区分 404、409 和服务端失败，保留[错误编号解析](../../frontend/src/console/lib/api-result.ts)。[详情页](../../frontend/src/console/views/sources/SourceItemsView.vue)单独展示本来源的逐条失败，提供刷新及适用时的原 UID 重试入口。即使行在搜索范围或首屏外也能看到错误。由用户关闭或重试成功后清除，其他操作成功、SSE 通知或回查失败均不能遮住它。同步[状态文案](../../frontend/src/console/services/sources/source-display.ts)、[中文](../../frontend/src/console/i18n/locales/zh-CN.ts)和[英文](../../frontend/src/console/i18n/locales/en.ts)。
+
+### 收尾验收
+
+使用隔离 SQLite、启用外键与 FTS、模拟向量库和文件存储。用事件控制先后，不靠固定延时。以下是待验证行为，首版记录的“索引时手动删除 409”不再作为通过条件。
+
+1. **在途批次。** 同批 X、Y 索引中，分别把 X 挡在解析、末批嵌入和 SQL 已提交但向量写入未退出的位置。手动删除 X，新会话能先读到 DELETING，此时 X 不可检索，未删向量、文件或行，等待期间不持有请求或删除会话。Y 能独立完成。放行 X，核对不再开始下一批，X 仅跳过一次，最后一批也被清理，200 后行、正文、片段、FTS、向量和文件均无残留。用同数字 ID 的新条目确认没有迟到写入。
+2. **时序与隔离。** 覆盖已请求暂停、等名额时已删行、领取与删除各自先提交、完成先提交、遗留 PROCESSING 无 worker。核对同 UID 正在删除才返回 409，跨来源误用 UID 返回 404，未认证仍拒绝，另一 UID 可同时删除。网页过期清理继续按 [C 的规则](#c-删除与领取竞争)跳过活跃项，不触发停写。
+3. **失败与取消。** 首次提交失败无外部清理。分别注入部分向量写入、删除向量失败、文件失败、最终回滚与最终提交后回执丢失。核对新会话查证、错误编号、原 UID 重试和计数。在等待索引时取消 DELETE，重试仍等该 worker。存储线程运行中取消，线程退出前同 UID 不能重入。检查会话退出和连接归还。
+4. **页面。** 延迟 DELETE 响应，确认单条和批量都保留原行并显示“删除中”，无索引进度，不能重复提交，其他行仍可操作。让列表先于 200 返回且缺少目标行，仍需等成功回执再移除。混合成功和失败时，仅成功行移除，失败行保留并明确告知原因。验证回查也失败、切页返回、重载后遗留 deleting 和按原 UID 重试。重放旧进度、暂停回执和 SSE 断流，不能覆盖删除反馈、复活已删除行或影响健康流。SSE 断流本身保持静默。
 
 ### 独立评估，不随 P3.6 实施
 
@@ -299,13 +420,13 @@ async function refreshAfterStream() {
 
 按修复项选取已有测试。新增用例或测试文件前先说明覆盖行为及理由，取得确认。契约变化导致旧断言失效时直接更新，保留有效断言。未自动覆盖的窗口用隔离实验记录，不以现有测试通过代替复现验收。
 
-| 项目 | 已有测试需要注意的地方                                                                                                                                                                                                                                                                                                                                   | OpenAPI 预期                                                                     |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| A | [test_rag_jobs.py](../../backend/tests/unit/test_rag_jobs.py) 的 `second` 是抓取，改为断言 `source_ingest_active` 冲突，保留原任务不受影响和结束后可再启动的检查。[source-store.test.ts](../../frontend/tests/unit/console/source-store.test.ts) 补齐响应类型和目标，断言 202 不预写状态，保留上传合并、暂停回执、同源两个 Job 登记检查。[test_indexing.py](../../backend/tests/unit/test_indexing.py) 已覆盖底层替换旧索引，仍须按 [A 验收](#a-验收)核对经 HTTP 受理、去重、重建和实际发布。 | 三个启动 POST 声明 409，抓取可返回两种 `detail`，索引与恢复只返回 `source_crawl_active`。202 和查询结构不变，未完成集合不对外公开 |
-| B | [test_api.py](../../backend/tests/integration/test_api.py) 只覆盖结束后回放，不能证明慢端退出。[source-flow.test.ts](../../frontend/tests/integration/console/source-flow.test.ts) 保留事件应用与流尾刷新断言，静默校正和多任务进度按 [B 验收](#b-验收)核对。 | 无差异 |
-| C    | [test_source_services.py](../../backend/tests/unit/test_source_services.py) 在同一会话重命名后直接删除。切换工厂前先提交准备数据和重命名，避免测试自身占写锁。[test_source_pipeline.py](../../backend/tests/integration/test_source_pipeline.py) 切换共享删除入口，保留向量、文件和新会话回读断言。                                                      | 条目枚举新增 deleting，核对受影响路由的 409、暂停回执与列表。来源和 Job 枚举不变 |
+| 项目 | 已有测试和对照 | OpenAPI 预期 |
+| --- | --- | --- |
+| A、B 回归 | 保留 [test_rag_jobs.py](../../backend/tests/unit/test_rag_jobs.py) 的并发冲突与回放、[source-store.test.ts](../../frontend/tests/unit/console/source-store.test.ts) 的多 Job 和暂停回执、[source-flow.test.ts](../../frontend/tests/integration/console/source-flow.test.ts) 的流尾校正。慢端与跨任务时序另见 [B 验收](#b-验收) | 任务、SSE 和启动响应无差异 |
+| C 收尾 | [test_source_services.py](../../backend/tests/unit/test_source_services.py) 单独构造删除服务时传入模拟等待回调，[test_source_pipeline.py](../../backend/tests/integration/test_source_pipeline.py) 使用 `runtime_overrides` 中的共享删除服务。保留向量、文件和新会话回读断言。核对 [test_indexing.py](../../backend/tests/unit/test_indexing.py) 的替换、暂停和失败路径及 [test_api.py](../../backend/tests/integration/test_api.py) 的鉴权与任务入口 | 对照 `0d520b46`，仅条目 DELETE 的冲突说明和必要描述变化。保持认证、路径参数、响应模型和枚举，核对无重复路由 |
+| C 前端 | [source-services.test.ts](../../frontend/tests/unit/console/source-services.test.ts) 中 processing 的 `canDelete: false` 改为 true，保留暂停、重命名、下载和进度断言。逐项核对[收尾验收](#收尾验收) | 不新增条目状态或删除接口 |
 
-在 `backend/` 使用隔离配置、临时数据和模拟组件。A 用第一、二组，B 用第一组，C 用第三组。
+在 `backend/` 使用隔离配置、临时数据和模拟组件。首版 A 用第一、二组，B 用第一组，C 用第三组。收尾跑第三组并加 `tests/unit/test_rag_jobs.py`。修改索引器的向量操作时补跑 [P4 与 P5](#p4-与-p5) 末尾的索引和评测检查。
 
 ```powershell
 uv run --no-sync pytest -q -m "not live" tests/unit/test_rag_jobs.py tests/integration/test_api.py
@@ -331,6 +452,6 @@ pnpm typecheck
 ## 保留的后续事项
 
 - 进程强杀可能留下 PROCESSING、PAUSE_REQUESTED。快照哈希无法区分同一内容的不同执行者。租约、崩溃接管、多进程调度、整源跨存储恢复另行设计。
-- [URL 列表发现](../../backend/app/ingestion/crawler/crawler.py)达到 `max_pages` 会截断，未发现的项可能仍在配置中。另行核对过期候选选择规则。C 只处理删除执行与领取互斥。
+- [URL 列表发现](../../backend/app/ingestion/crawler/crawler.py)达到 `max_pages` 会截断，未发现的项可能仍在配置中。另行核对过期候选选择规则。C 收尾保留自动清理候选规则，只放开手动删除的状态限制。
 - `DocumentContent` 的 `uselist=False` 没有对应唯一约束。继续对重复正文报错并回滚，增加唯一约束前先查重并决定冲突处理方式。
 - 暂留 `SearchHit` 的引用元数据。若改为 Chat 按 Top K 补查，先评估权限、版本一致性和成本。调试信息对外开放前需独立响应模型、权限与脱敏设计。

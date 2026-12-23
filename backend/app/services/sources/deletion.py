@@ -104,7 +104,7 @@ class SourceItemDeletionService:
         allowed = [Status.PENDING, Status.FAILED, Status.COMPLETED]
         if stale is None:
             allowed.extend((Status.PAUSED, Status.DELETING))
-        async with self.session_factory.begin() as session:
+        async with self.session_factory() as session, session.begin():
             crud = SourceCRUD(session)
             claimed = await crud.claim_source_item_for_deletion(
                 source_uid=source_uid,
@@ -129,7 +129,7 @@ class SourceItemDeletionService:
 
     async def _finish(self, source_uid: str, item_uid: str, item_id: int) -> None:
         try:
-            async with self.session_factory.begin() as session:
+            async with self.session_factory() as session, session.begin():
                 deleted = await SourceCRUD(session).finish_source_item_deletion(
                     source_uid=source_uid,
                     source_item_uid=item_uid,
