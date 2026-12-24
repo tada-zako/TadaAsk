@@ -69,7 +69,6 @@ MAX_INGEST_SOURCE_ITEMS = 10  # 每次 ingest 的最大数据项数量
 
 
 router = APIRouter()
-deletion_router = APIRouter()
 
 
 async def _start_job(manager: RAGJobManagerDeps, **kwargs):
@@ -549,7 +548,7 @@ async def get_source_item_download(
     return RedirectResponse(url=download_info.target, status_code=307)
 
 
-@deletion_router.delete(
+@router.delete(
     "/{source_uid}/items/{source_item_uid}",
     response_model=SourceItemDeleteResponse,
     responses=_conflict_response("Source item deletion already in progress"),

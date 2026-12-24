@@ -93,7 +93,10 @@ class SourceItemIndexingService:
     )
 
     async def wait_for_item(self, uid: str) -> None:
-        """等待当前条目停写，不影响同批其他条目"""
+        """仅等待本实例中该 UID 当前的索引任务停写，无任务时立即返回
+
+        不取消任务，也不阻止后续任务启动。删除方须先提交 DELETING 阻止新的索引认领。
+        """
         if (done := self._running.get(uid)) is not None:
             await done.wait()
 

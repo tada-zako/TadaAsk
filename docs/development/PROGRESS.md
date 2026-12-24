@@ -1,12 +1,18 @@
 # TadaAsk 后端架构升级进度
 
-**P3.6 收尾已在 `codex/fix-source-item-deletion` 本地完成，待评审。** 起点 `0d520b46`，未推送或合并。P4、P5 未开始。
+**P3.6 已通过人工复审，在 `codex/fix-source-item-deletion` 本地正式收尾。** 未推送或合并。P4、P5 未开始。
 
 ## 下一会话从这里开始
 
-1. 先读 [AGENTS.md](../../AGENTS.md) 和 [PLAN.md](PLAN.md)，核对 `git status -sb --untracked-files=all` 和最近提交。PLAN 保留实施前的方案，以本页[收尾交付](#p36-收尾交付)为准。
-2. 优先评审 `0d520b46..048b5ee7`。重点检查删除等待、失败恢复与前端逐条反馈。通过后再设计 P4 的资源所有权及最小接口。
-3. 评审范围为 `main..codex/fix-rag-jobs`（A、B）和 `codex/fix-rag-jobs..codex/fix-source-item-deletion`（C）。前后端同步升级。回退前停止新删除，用新版按原 UID 处理遗留条目，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。整源竞争和跨域显式续接仍[独立评估](PLAN.md#独立评估不随-p36-实施)。评审后再设计 P4。
+1. 先读 [AGENTS.md](../../AGENTS.md) 和 [PLAN.md](PLAN.md)，核对 `git status -sb --untracked-files=all` 和最近提交。P3.6 最终行为见 [复审补充结论](PLAN.md#p36-复审补充结论)。
+2. 下一阶段设计 P4 的 RAGRuntime 最小接口，明确自行创建和借用 AppResources 时的资源所有权及生命周期。
+3. P3.6 包含 `main..codex/fix-rag-jobs`（A、B）和 `codex/fix-rag-jobs..codex/fix-source-item-deletion`（C）。前后端同步升级。回退前停止新删除，用新版按原 UID 处理遗留条目，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。整源竞争和跨域显式续接仍[独立评估](PLAN.md#独立评估不随-p36-实施)。
+
+## P3.6 最终复审
+
+- 以 `528b97b1` 为基线，管理员令牌校验统一使用短会话，DELETE 并回 Source 路由。以下历史记录中独立路由和自动清理的状态限制已取消。
+- URL_LIST 按完整配置中的规范化 URL 判断去留，过滤、截断或零发现均不改变保留范围。自动清理与手动删除共用所有状态下的删除流程，移除 `stale` 参数及其额外校验。提交 DELETING 后等待同一实例中该条目停写，再读取清单。正在删除时跳过，遗留 DELETING 可重试。
+- 在 backend 运行 `uv run --no-sync ruff format`（仅改动的 7 个 Python 文件）和 `uv run --no-sync ruff check app tests`，均通过。`uv run --no-sync pytest -q -m "not live" tests/unit/test_source_services.py tests/unit/test_ingestion.py tests/unit/test_rag_jobs.py tests/integration/test_api.py tests/integration/test_chat_pipeline.py tests/integration/test_source_pipeline.py tests/integration/test_database.py` 共 15 项通过。URL 截断、零发现及各状态自动清理仅核对代码路径，未新增专项测试。
 
 ## P3.6 收尾交付
 

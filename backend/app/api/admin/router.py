@@ -10,7 +10,7 @@ from .endpoints import (
     source,
     source_sse,
 )
-from .endpoints.auth import get_current_admin, get_current_admin_factory
+from .endpoints.auth import get_current_admin
 
 router = APIRouter()
 
@@ -29,16 +29,10 @@ router.include_router(
     dependencies=[Depends(get_current_admin)],
 )
 router.include_router(
-    source.deletion_router,
-    prefix="/source",
-    tags=["Source"],
-    dependencies=[Depends(get_current_admin_factory)],
-)
-router.include_router(
     source_sse.router,
     prefix="/source",
     tags=["Source", "SSE"],
-    dependencies=[Depends(get_current_admin_factory)],
+    dependencies=[Depends(get_current_admin)],
 )
 router.include_router(
     model_profile.router,
@@ -52,7 +46,7 @@ router.include_router(
 router.include_router(
     chat_stream.router,
     tags=["Chat", "SSE"],
-    dependencies=[Depends(get_current_admin_factory)],
+    dependencies=[Depends(get_current_admin)],
 )
 router.include_router(
     session_endpoints.router,

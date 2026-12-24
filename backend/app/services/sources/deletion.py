@@ -45,7 +45,6 @@ class SourceItemDeletionService:
         *,
         source_uid: str,
         source_item_uid: str,
-        stale: tuple[int, str] | None = None,
     ) -> SourceItemDeleteResult:
         key = (source_uid, source_item_uid)
         if key in self._active:
@@ -54,10 +53,9 @@ class SourceItemDeletionService:
             )
         self._active.add(key)
         try:
-            await self._mark_deleting(*key, stale=stale)
-            if stale is None:
-                # 当前批次可能还会提交片段映射，等它停写后再读取清单
-                await self.wait_for_item(source_item_uid)
+            await self._mark_deleting(*key)
+            # 提交 DELETING 后等待在途写入结束，再读取最新的片段映射
+            await self.wait_for_item(source_item_uid)
             target = await self._load_target(*key)
             file_deleted = await self._cleanup(target)
             await self._finish(source_uid, source_item_uid, target.item_id)
@@ -67,26 +65,15 @@ class SourceItemDeletionService:
         finally:
             self._active.remove(key)
 
-    async def _mark_deleting(
-        self, source_uid: str, item_uid: str, *, stale: tuple[int, str] | None
-    ) -> None:
-        allowed = (
-            tuple(Status)
-            if stale is None
-            else (Status.PENDING, Status.FAILED, Status.COMPLETED)
-        )
+    async def _mark_deleting(self, source_uid: str, item_uid: str) -> None:
         async with self.session_factory() as session, session.begin():
             crud = SourceCRUD(session)
             claimed = await crud.claim_source_item_for_deletion(
                 source_uid=source_uid,
                 source_item_uid=item_uid,
-                allowed=allowed,
-                stale=stale,
             )
             if not claimed:
-                if stale is None:
-                    raise SourceItemMissingError("Source item not found")
-                raise SourceItemDeleteConflictError("Stale item is busy or has changed")
+                raise SourceItemMissingError("Source item not found")
 
     async def _load_target(self, source_uid: str, item_uid: str) -> _DeletionTarget:
         async with self.session_factory() as session:

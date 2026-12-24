@@ -18,6 +18,7 @@ from app.ingestion.crawler import (
 from app.db.models import Source
 from app.db.schemas import WebCrawlConfig, SourceItemInternal
 from app.services.document_codec import encode_document
+from app.utils import normalize_url
 from app.crud import SourceCRUD
 from app.core.exceptions import SourceItemDeleteConflictError, SourceItemMissingError
 from app.api.schemas import RAGSyncCounters, RAGSyncEvent
@@ -50,7 +51,6 @@ class CrawlWorkerDone:
 class StaleSourceItemRef:
     """待清理的历史 source item 轻量引用。"""
 
-    id: int
     uid: str
     item_key: str
 
@@ -131,7 +131,6 @@ class WebCrawlSyncService:
 
         # 1.1 discover URL
         discovered_urls = await self.crawler.discover_urls(config=config)
-        discovered_item_keys = {discovered.item_key for discovered in discovered_urls}
         counters.discovered = len(discovered_urls)
         crawl_log.bind(
             discovered_count=counters.discovered,
@@ -139,20 +138,6 @@ class WebCrawlSyncService:
 
         if not discovered_urls:
             crawl_log.warning("Web crawl discovered no URLs")
-            crawl_log.bind(
-                event="rag.web_crawl.completed",
-                discovered_count=0,
-                duration_ms=round((time.perf_counter() - started_at) * 1000, 3),
-            ).info("Web crawl materialization completed")
-            yield RAGSyncEvent(
-                event=RAGSyncEventType.SYNC_COMPLETE,
-                source_uid=source_ref.uid,
-                ingest_stage=IngestStage.COMPLETED,
-                sync_progress=1.0,
-                counters=counters,
-                message=("no URLs discovered with the given configuration"),
-            )
-            return
 
         # 1.2 依次发送 discover 事件
         for discovered in discovered_urls:
@@ -285,13 +270,13 @@ class WebCrawlSyncService:
         async for cleanup_event in self._cleanup_stale_source_items(
             source_ref=source_ref,
             config=config,
-            discovered_item_keys=discovered_item_keys,
             counters=counters,
         ):
             yield cleanup_event
 
         crawl_log.bind(
             event="rag.web_crawl.completed",
+            duration_ms=round((time.perf_counter() - started_at) * 1000, 3),
             upserted_count=counters.upserted,
             failed_count=counters.failed,
         ).info("Web crawl materialization completed")
@@ -486,24 +471,22 @@ class WebCrawlSyncService:
         *,
         source_ref: SourceRef,
         config: WebCrawlConfig,
-        discovered_item_keys: set[str],
         counters: RAGSyncCounters,
     ) -> AsyncIterable[RAGSyncEvent]:
         """
-        清理本轮未发现的历史网页项。
+        只清理已从本轮 URL 列表配置移除的历史网页项
 
-        当前只对 url_list 开启硬删除；
+        TODO: 当前只对 url_list 开启硬删除；
         后续扩展 sitemap/site_root 需要先确认 discovery 完整
         且未被 max_pages 截断，再开放清理逻辑
         """
-        if config.entry_type != CrawlEntryType.URL_LIST:
-            # 跳过暂不支持类型
+        if config.entry_type != CrawlEntryType.URL_LIST or not config.urls:
             return
 
-        # 加载所有旧 source_items
+        # 抓取过滤和 max_pages 只限制本轮抓取，不改变网页的保留范围
         stale_items = await self._load_stale_source_items(
             source_ref=source_ref,
-            discovered_item_keys=discovered_item_keys,
+            configured_item_keys={normalize_url(str(url)) for url in config.urls},
         )
         if not stale_items:
             return
@@ -520,7 +503,6 @@ class WebCrawlSyncService:
                 result = await self.deletion.delete_source_item(
                     source_uid=source_ref.uid,
                     source_item_uid=stale_item.uid,
-                    stale=(stale_item.id, stale_item.item_key),
                 )
             except (SourceItemDeleteConflictError, SourceItemMissingError):
                 counters.skipped += 1
@@ -531,7 +513,7 @@ class WebCrawlSyncService:
                     ingest_stage=IngestStage.SKIPPED,
                     sync_progress=0.9,
                     counters=counters,
-                    message=f"Stale web page changed or busy: {stale_item.item_key}",
+                    message=f"Stale web page missing or busy: {stale_item.item_key}",
                 )
                 continue
             except Exception as exc:
@@ -581,7 +563,7 @@ class WebCrawlSyncService:
         self,
         *,
         source_ref: SourceRef,
-        discovered_item_keys: set[str],
+        configured_item_keys: set[str],
     ) -> list[StaleSourceItemRef]:
         """
         加载本轮 URL 列表中已经不存在的历史 source items;
@@ -591,13 +573,12 @@ class WebCrawlSyncService:
             source_crud = SourceCRUD(session)
             source_items = await source_crud.list_source_items_not_in_item_keys(
                 source_id=source_ref.id,
-                item_keys=discovered_item_keys,
+                item_keys=configured_item_keys,
             )
 
         return [
             # 转换为 StaleSourceItemRef 对象
             StaleSourceItemRef(
-                id=item.id,
                 uid=item.uid,
                 item_key=item.item_key,
             )

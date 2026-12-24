@@ -219,18 +219,12 @@ class SourceCRUD:
         *,
         source_uid: str,
         source_item_uid: str,
-        allowed: Sequence[SourceItemProcessStatus],
-        stale: tuple[int, str] | None,
     ) -> bool:
         stmt = update(SourceItem).where(
             SourceItem.source_id
             == select(Source.id).where(Source.uid == source_uid).scalar_subquery(),
             SourceItem.uid == source_item_uid,
-            SourceItem.status.in_(allowed),
         )
-        if stale is not None:
-            item_id, item_key = stale
-            stmt = stmt.where(SourceItem.id == item_id, SourceItem.item_key == item_key)
         result = await self.session.execute(
             stmt.values(status=SourceItemProcessStatus.DELETING)
         )
