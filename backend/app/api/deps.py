@@ -30,6 +30,7 @@ from app.services.sources import (
     SourceService,
     SourceItemUploadService,
     SourceItemService,
+    SourceItemDeletionService,
     WebCrawlSyncService,
 )
 from app.services.indexing import SourceItemIndexingService
@@ -276,16 +277,23 @@ def get_source_item_upload_service(
     )
 
 
+def get_source_item_deletion_service(request: Request) -> SourceItemDeletionService:
+    return request.app.state.source_item_deletion_service
+
+
+SourceItemDeletionServiceDeps = Annotated[
+    SourceItemDeletionService, Depends(get_source_item_deletion_service)
+]
+
+
 def get_source_item_service(
     source_crud: "SourceCRUDeps",
     file_storage: "FileStorageDeps",
-    vector_db: "VectorDBDeps",
 ) -> SourceItemService:
     """SourceItemService 依赖注入接口"""
     return SourceItemService(
         source_crud=source_crud,
         file_storage=file_storage,
-        vector_db=vector_db,
     )
 
 

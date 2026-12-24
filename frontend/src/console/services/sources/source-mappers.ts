@@ -76,8 +76,9 @@ export function toSourceItemRow(
   sourceType: SourceType,
   itemProgress?: number | null,
 ): SourceItemRow {
-  const progress = normalizeProgress(itemProgress);
   const status = sourceItem.status;
+  const progress =
+    status === "deleting" ? null : normalizeProgress(itemProgress);
   const showProgress =
     progress !== null ||
     status === "processing" ||
@@ -110,9 +111,15 @@ export function toSourceItemRow(
       status === "pending" || status === "failed" || status === "completed",
     canPause: status === "processing",
     canResume: status === "paused",
-    canRename: status !== "processing" && status !== "pause_requested",
-    canDelete: status !== "processing" && status !== "pause_requested",
-    canDownload: sourceType === "local_file" && Boolean(sourceItem.storageKey),
+    canRename:
+      status !== "deleting" &&
+      status !== "processing" &&
+      status !== "pause_requested",
+    canDelete: true,
+    canDownload:
+      status !== "deleting" &&
+      sourceType === "local_file" &&
+      Boolean(sourceItem.storageKey),
     sourceItem,
   };
 }

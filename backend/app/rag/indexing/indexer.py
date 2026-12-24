@@ -10,6 +10,7 @@ from app.rag.chromadb import VectorDatabase
 from app.rag.embedding import EmbeddingProvider
 from app.rag.text_splitter import TextChunk, TextSplitter
 from app.utils import calculate_text_hash
+from app.utils.async_tasks import wait_for_storage
 
 from .models import IndexChunk, IndexProgress, IndexStage, IndexTarget
 from .store import IndexStore
@@ -72,10 +73,12 @@ class DocumentIndexer:
     async def _clear_previous(self, target: IndexTarget) -> None:
         old_ids = await self.store.list_vector_ids(source_item_id=target.source_item_id)
         if old_ids:
-            await _run_vector_write(
-                self.vector_db.delete_data_from_collection,
-                collection_name=target.collection_name,
-                ids=old_ids,
+            await wait_for_storage(
+                asyncio.to_thread(
+                    self.vector_db.delete_data_from_collection,
+                    collection_name=target.collection_name,
+                    ids=old_ids,
+                )
             )
         await self.store.delete_chunks(source_item_id=target.source_item_id)
 
@@ -121,18 +124,20 @@ class DocumentIndexer:
         await self.store.insert_chunks(
             source_item_id=target.source_item_id, chunks=rows
         )
-        await _run_vector_write(
-            self.vector_db.add_data_to_collection,
-            collection_name=target.collection_name,
-            ids=[row.vector_id for row in rows],
-            embeddings=embeddings,
-            metadatas=[
-                {
-                    "source_item_id": target.source_item_id,
-                    "chunk_index": row.chunk_index,
-                }
-                for row in rows
-            ],
+        await wait_for_storage(
+            asyncio.to_thread(
+                self.vector_db.add_data_to_collection,
+                collection_name=target.collection_name,
+                ids=[row.vector_id for row in rows],
+                embeddings=embeddings,
+                metadatas=[
+                    {
+                        "source_item_id": target.source_item_id,
+                        "chunk_index": row.chunk_index,
+                    }
+                    for row in rows
+                ],
+            )
         )
 
 
@@ -150,26 +155,3 @@ def _page_at(document: ParsedDocument, pos: int) -> int | None:
         if start <= pos < end:
             return page
     return None
-
-
-async def _run_vector_write(operation: Callable[..., object], **kwargs: object) -> None:
-    task = asyncio.create_task(asyncio.to_thread(operation, **kwargs))
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # 外层再次取消时仍等待同一个任务
-                continue
-            except Exception:
-                # 内部异常在下面统一取出
-                break
-        if not task.cancelled():
-            error = task.exception()
-            if error is not None:
-                logger.opt(exception=error).error(
-                    "Vector write failed during cancellation"
-                )
-        raise

@@ -851,7 +851,7 @@ export const en = {
       confirmRenameAria: "Confirm source item rename",
       deleteTitle: "Delete selected item?",
       deleteDescription:
-        "This removes the source item and cleans up related file/vector data when supported by the backend.",
+        "This will stop indexing the selected items and delete them along with their files and index data.",
     },
     settings: {
       openAria: "Open {name} source settings",
@@ -909,7 +909,20 @@ export const en = {
         pending: "Pending",
         processing: "Processing",
       },
+      deletion: {
+        failed: "Deletion failed. {reason}",
+        feedback: "“{title}” — {reason}",
+        busy: "Deletion is already in progress. Refresh to check the status.",
+        missing: "Item not found. Refresh the list.",
+        unknown:
+          "Deletion could not be confirmed. Refresh to check the status.",
+        unconfirmed: "Deletion unconfirmed",
+        incomplete: "Deletion incomplete",
+        dismiss: "Dismiss",
+      },
+      retryDelete: "Retry deletion",
       itemStatus: {
+        deleting: "Deleting",
         completed: "Indexed",
         failed: "Failed",
         pause_requested: "Pausing",

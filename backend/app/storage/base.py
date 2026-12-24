@@ -27,7 +27,7 @@ class FileStorage(Protocol):
         ...
 
     async def delete_file(self, key: str) -> bool:
-        """删除文件"""
+        """实际删除文件时返回 True，文件已不存在时返回 False"""
         ...
 
     async def exists(self, key: str) -> bool:
@@ -84,10 +84,11 @@ class LocalFileStorage:
         file_path = self.resolve_path(key)
 
         def _delete():
-            if file_path.exists():
+            try:
                 file_path.unlink()
-                return True
-            return False
+            except FileNotFoundError:
+                return False
+            return True
 
         return await asyncio.to_thread(_delete)
 

@@ -35,33 +35,16 @@ def _decode_token_data(token: str, settings: Settings) -> TokenData:
 
 
 async def get_current_admin(
-    admin_crud: AdminCRUDeps,
-    settings: SettingsDeps,
-    token: Annotated[str, Depends(oauth2_scheme)],
-) -> Admin:
-    """校验 Admin access token，并确认 token_version 仍然有效。"""
-    credentials_exception = HTTPException(
-        status_code=401, detail="Invalid authentication credentials"
-    )
-    token_data = _decode_token_data(token, settings)
-    admin = await admin_crud.get_admin_by_username(username=token_data.username)
-    if not admin or admin.token_version != token_data.token_version:
-        raise credentials_exception
-    return admin
-
-
-async def get_current_admin_factory(
     session_factory: SessionFactoryDeps,
     settings: SettingsDeps,
     token: Annotated[str, Depends(oauth2_scheme)],
 ) -> Admin:
-    """长连接场景使用短事务完成 Admin token 校验。"""
+    """在独立短会话中查询管理员，返回前释放鉴权连接"""
     credentials_exception = HTTPException(
         status_code=401, detail="Invalid authentication credentials"
     )
     token_data = _decode_token_data(token, settings)
 
-    # 通过即使创建的短连接 session，避免 session 在整个 request 周期内不关闭
     async with session_factory() as session:
         admin_crud = AdminCRUD(session=session)
         admin = await admin_crud.get_admin_by_username(username=token_data.username)

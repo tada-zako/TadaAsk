@@ -82,6 +82,14 @@ const renameTarget = ref<SourceItemRow | null>(null);
 const renameTitle = ref("");
 const deleteOpen = ref(false);
 const deleteTargetUids = ref<string[]>([]);
+const retryingDeletion = computed(
+  () =>
+    deleteTargetUids.value.length === 1 &&
+    props.rows.some(
+      (row) =>
+        row.uid === deleteTargetUids.value[0] && row.status === "deleting",
+    ),
+);
 
 const isWebCrawl = computed(() => props.sourceType === "web-crawl");
 const entityLabel = computed(() =>
@@ -90,9 +98,13 @@ const entityLabel = computed(() =>
     : t("sources.itemsTable.files"),
 );
 const selectedUidSet = computed(() => new Set(props.selectedItemUids));
-const rowUidSet = computed(() => new Set(props.rows.map((row) => row.uid)));
+const selectableRows = computed(() =>
+  props.rows.filter(
+    (row) => row.canDelete || row.canIndex || row.canPause || row.canResume,
+  ),
+);
 const selectedRows = computed(() =>
-  props.rows.filter((row) => selectedUidSet.value.has(row.uid)),
+  selectableRows.value.filter((row) => selectedUidSet.value.has(row.uid)),
 );
 const selectedLabel = computed(() =>
   t("sources.itemsTable.selected", {
@@ -106,7 +118,7 @@ const headerChecked = computed<CheckboxValue>(() => {
     return false;
   }
 
-  if (selectedRows.value.length === props.rows.length) {
+  if (selectedRows.value.length === selectableRows.value.length) {
     return true;
   }
 
@@ -125,12 +137,12 @@ function toggleAll(value: CheckboxValue): void {
   const next = new Set(props.selectedItemUids);
 
   if (normalizeChecked(value)) {
-    for (const row of props.rows) {
+    for (const row of selectableRows.value) {
       next.add(row.uid);
     }
   } else {
-    for (const rowUid of rowUidSet.value) {
-      next.delete(rowUid);
+    for (const row of props.rows) {
+      next.delete(row.uid);
     }
   }
 
@@ -228,6 +240,12 @@ function badgeClass(tone: SourceTone): string {
   return "border-(--line-soft) bg-(--surface-panel-soft) text-(--text-muted)";
 }
 
+function deleteAction(row: SourceItemRow) {
+  return row.status === "deleting"
+    ? t("sources.service.retryDelete")
+    : t("sources.common.actions.delete");
+}
+
 function rowProcessAction(row: SourceItemRow): string {
   if (row.canPause) {
     return t("sources.common.actions.pause");
@@ -323,7 +341,7 @@ function rowProcessAction(row: SourceItemRow): string {
                   })
                 "
                 class="mx-auto"
-                :disabled="isLoading || rows.length === 0"
+                :disabled="isLoading || !selectableRows.length"
                 @update:model-value="handleToggleAll"
               />
             </TableHead>
@@ -362,6 +380,7 @@ function rowProcessAction(row: SourceItemRow): string {
           <TableRow v-for="row in rows" v-else :key="row.uid">
             <TableCell class="text-center">
               <Checkbox
+                :disabled="row.status === 'deleting' && !row.canDelete"
                 :model-value="selectedUidSet.has(row.uid)"
                 :aria-label="
                   t('sources.itemsTable.selectRowAria', { title: row.title })
@@ -398,8 +417,9 @@ function rowProcessAction(row: SourceItemRow): string {
 
             <TableCell>
               <!-- indexing 进度条 -->
+              <span v-if="row.status === 'deleting'">—</span>
               <div
-                v-if="row.progress !== null"
+                v-else-if="row.progress !== null"
                 class="flex w-40 items-center gap-2"
               >
                 <Progress
@@ -509,7 +529,7 @@ function rowProcessAction(row: SourceItemRow): string {
                       type="button"
                       :aria-label="
                         t('sources.itemsTable.actionAria', {
-                          action: t('sources.common.actions.delete'),
+                          action: deleteAction(row),
                           title: row.title,
                         })
                       "
@@ -523,7 +543,7 @@ function rowProcessAction(row: SourceItemRow): string {
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent>
-                    {{ t("sources.common.actions.delete") }}
+                    {{ deleteAction(row) }}
                   </TooltipContent>
                 </Tooltip>
               </div>
@@ -576,7 +596,11 @@ function rowProcessAction(row: SourceItemRow): string {
     <AlertDialogContent>
       <AlertDialogHeader>
         <AlertDialogTitle>
-          {{ t("sources.itemsTable.deleteTitle") }}
+          {{
+            retryingDeletion
+              ? t("sources.service.retryDelete")
+              : t("sources.itemsTable.deleteTitle")
+          }}
         </AlertDialogTitle>
         <AlertDialogDescription>
           {{ t("sources.itemsTable.deleteDescription") }}
@@ -590,7 +614,11 @@ function rowProcessAction(row: SourceItemRow): string {
           class="bg-red-500 text-white hover:bg-red-500/90"
           @click="submitDelete"
         >
-          {{ t("sources.common.actions.delete") }}
+          {{
+            retryingDeletion
+              ? t("sources.service.retryDelete")
+              : t("sources.common.actions.delete")
+          }}
         </AlertDialogAction>
       </AlertDialogFooter>
     </AlertDialogContent>

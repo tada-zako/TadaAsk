@@ -1840,7 +1840,7 @@ export interface components {
          * @description source_item 文档处理状态
          * @enum {string}
          */
-        SourceItemProcessStatus: "pending" | "processing" | "pause_requested" | "paused" | "completed" | "failed";
+        SourceItemProcessStatus: "deleting" | "pending" | "processing" | "pause_requested" | "paused" | "completed" | "failed";
         /** SourceItemRead */
         SourceItemRead: {
             /** Itemkey */
@@ -3063,6 +3063,17 @@ export interface operations {
                     "application/json": components["schemas"]["SourceItemDeleteResponse"];
                 };
             };
+            /** @description Source item deletion already in progress */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        detail: string;
+                    };
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -3101,6 +3112,17 @@ export interface operations {
                     "application/json": components["schemas"]["SourceItemRead"];
                 };
             };
+            /** @description Source item is being deleted */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        detail: string;
+                    };
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -3133,6 +3155,17 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": unknown;
+                };
+            };
+            /** @description Source item is being deleted */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        detail: string;
+                    };
                 };
             };
             /** @description Validation Error */

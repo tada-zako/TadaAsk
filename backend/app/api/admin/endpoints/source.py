@@ -19,6 +19,7 @@ from ...deps import (
     SourceCRUDeps,
     SourceServiceDeps,
     SourceItemServiceDeps,
+    SourceItemDeletionServiceDeps,
     SourceItemUploadServiceDeps,
     WebCrawlSyncServiceDeps,
     SourceItemIndexingServiceDeps,
@@ -57,6 +58,7 @@ from app.core.exceptions import (
     SourceUpdateConflictError,
     SourceUpdateValidationError,
     SourceItemDeleteConflictError,
+    SourceItemMissingError,
     SourceItemDownloadUnsupportedError,
 )
 from app.services.sources.web_crawl import SourceRef
@@ -76,18 +78,19 @@ async def _start_job(manager: RAGJobManagerDeps, **kwargs):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-def _job_conflicts(*reasons: str) -> dict:
+def _conflict_response(description: str, *reasons: str) -> dict:
+    detail: dict[str, object] = {"type": "string"}
+    if reasons:
+        detail["enum"] = list(reasons)
     return {
         409: {
-            "description": "同来源任务冲突",
+            "description": description,
             "content": {
                 "application/json": {
                     "schema": {
                         "type": "object",
                         "required": ["detail"],
-                        "properties": {
-                            "detail": {"type": "string", "enum": list(reasons)}
-                        },
+                        "properties": {"detail": detail},
                     }
                 }
             },
@@ -480,7 +483,11 @@ async def list_source_items(
     return [SourceItemRead.model_validate(item) for item in items]
 
 
-@router.patch("/{source_uid}/items/{source_item_uid}", response_model=SourceItemRead)
+@router.patch(
+    "/{source_uid}/items/{source_item_uid}",
+    response_model=SourceItemRead,
+    responses=_conflict_response("Source item is being deleted"),
+)
 async def rename_source_item(
     source: ValidSourceDeps,
     source_item: Annotated[SourceItem, Depends(valid_source_item_from_path)],
@@ -491,11 +498,14 @@ async def rename_source_item(
     source_item_service: SourceItemServiceDeps,
 ):
     """重命名 source item 展示字段，不修改 storage_key 或物理文件。"""
-    renamed_item = await source_item_service.rename_source_item(
-        source=source,
-        source_item=source_item,
-        title=payload.title,
-    )
+    try:
+        renamed_item = await source_item_service.rename_source_item(
+            source=source,
+            source_item=source_item,
+            title=payload.title,
+        )
+    except SourceItemDeleteConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return SourceItemRead.model_validate(renamed_item)
 
 
@@ -503,10 +513,11 @@ async def rename_source_item(
     "/{source_uid}/items/{source_item_uid}/download",
     response_class=FileResponse,
     responses={
+        **_conflict_response("Source item is being deleted"),
         200: {
             "content": {"application/octet-stream": {}},
             "description": "Authenticated local source item download",
-        }
+        },
     },
 )
 async def get_source_item_download(
@@ -520,6 +531,8 @@ async def get_source_item_download(
             source=source,
             source_item=source_item,
         )
+    except SourceItemDeleteConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SourceItemDownloadUnsupportedError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -536,19 +549,23 @@ async def get_source_item_download(
 
 
 @router.delete(
-    "/{source_uid}/items/{source_item_uid}", response_model=SourceItemDeleteResponse
+    "/{source_uid}/items/{source_item_uid}",
+    response_model=SourceItemDeleteResponse,
+    responses=_conflict_response("Source item deletion already in progress"),
 )
 async def delete_source_item(
-    source: ValidSourceDeps,
-    source_item: Annotated[SourceItem, Depends(valid_source_item_from_path)],
-    source_item_service: SourceItemServiceDeps,
+    source_uid: Annotated[str, FastAPIPath(..., description="Source UID")],
+    source_item_uid: Annotated[str, FastAPIPath(..., description="数据项 UID")],
+    deletion: SourceItemDeletionServiceDeps,
 ):
     """删除 source item，并清理对应的向量与文件对象"""
     try:
-        result = await source_item_service.delete_source_item(
-            source=source,
-            source_item=source_item,
+        result = await deletion.delete_source_item(
+            source_uid=source_uid,
+            source_item_uid=source_item_uid,
         )
+    except SourceItemMissingError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except SourceItemDeleteConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -556,8 +573,8 @@ async def delete_source_item(
         ) from exc
 
     return SourceItemDeleteResponse(
-        source_uid=source.uid,
-        source_item_uid=source_item.uid,
+        source_uid=source_uid,
+        source_item_uid=source_item_uid,
         deleted_vector_count=result.deleted_vector_count,
         file_deleted=result.file_deleted,
     )
@@ -593,7 +610,9 @@ async def get_web_crawl_config(
     "/{source_uid}/crawl/sync",
     response_model=RAGJobStartResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses=_job_conflicts("source_crawl_active", "source_ingest_active"),
+    responses=_conflict_response(
+        "同来源任务冲突", "source_crawl_active", "source_ingest_active"
+    ),
 )
 async def sync_web_crawl(
     source: Annotated[Source, Depends(valid_web_crawl_source)],
@@ -636,7 +655,7 @@ async def sync_web_crawl(
     "/{source_uid}/document/indexing",
     response_model=RAGJobStartResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses=_job_conflicts("source_crawl_active"),
+    responses=_conflict_response("同来源任务冲突", "source_crawl_active"),
 )
 async def indexing_documents(
     source_uid: Annotated[str, Depends(valid_source_uid)],
@@ -737,7 +756,7 @@ async def pause_ingest(
     "/{source_uid}/document/resume",
     response_model=RAGJobStartResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses=_job_conflicts("source_crawl_active"),
+    responses=_conflict_response("同来源任务冲突", "source_crawl_active"),
 )
 async def resume_ingest(
     source_uid: Annotated[str, Depends(valid_source_uid)],

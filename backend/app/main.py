@@ -60,7 +60,7 @@ from app.services.indexing import (
     SourceItemIndexingService,
 )
 from app.services.jobs import RAGJobManager
-from app.services.sources import WebCrawlSyncService
+from app.services.sources import SourceItemDeletionService, WebCrawlSyncService
 from app.api import admin, visitor
 from app.api.admin.cors import AdminScopedCORSMiddleware
 from app.api.visitor.widget_cors import WidgetScopedCORSMiddleware
@@ -339,11 +339,17 @@ async def _initialize_services(
         ),
     )
     app.state.source_item_indexing_service = indexing_service
+    app.state.source_item_deletion_service = SourceItemDeletionService(
+        wait_for_item=indexing_service.wait_for_item,
+        session_factory=session_factory,
+        file_storage=file_storage,
+        vector_db=vector_db,
+    )
     app.state.web_crawl_sync_service = WebCrawlSyncService(
         session_factory=session_factory,
         crawler=app.state.web_crawler,
         html_parser=app.state.html_page_parser,
-        vector_db=vector_db,
+        deletion=app.state.source_item_deletion_service,
     )
     app.state.rag_job_manager = RAGJobManager()
 

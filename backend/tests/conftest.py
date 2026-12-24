@@ -40,7 +40,7 @@ from app.rag.indexing import DocumentIndexer
 from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
 from app.rag.search import HybridSearch
 from app.services.search import RAGRetrievalService
-from app.services.sources import WebCrawlSyncService
+from app.services.sources import SourceItemDeletionService, WebCrawlSyncService
 from app.storage.base import LocalFileStorage
 from tests.helpers import (
     FakeEmbeddingProvider,
@@ -183,7 +183,29 @@ def runtime_overrides(
     crawler = WebCrawler(timeout=2.0, user_agent="TadaAsk-Test/1.0")
     html_parser = HTMLPageParser()
 
+    indexing = SourceItemIndexingService(
+        lifecycle=SourceItemLifecycle(session_factory=session_factory),
+        contents=DocumentContentService(
+            session_factory=session_factory,
+            file_storage=file_storage,
+            file_parser_factory=file_parser_factory,
+        ),
+        indexer=DocumentIndexer(
+            store=SQLiteIndexStore(session_factory=session_factory),
+            vector_db=fake_vector_db,
+            text_splitter=fake_text_splitter,
+            embedding=fake_embedding,
+            tokenize_for_index=fts_provider.tokenize_for_index,
+        ),
+    )
+    deletion = SourceItemDeletionService(
+        wait_for_item=indexing.wait_for_item,
+        session_factory=session_factory,
+        file_storage=file_storage,
+        vector_db=fake_vector_db,
+    )
     return {
+        "source_item_deletion_service": deletion,
         "visitor_rate_limiter": VisitorRateLimiter(
             enabled=False,
             ip_project_per_minute=1,
@@ -219,26 +241,12 @@ def runtime_overrides(
             generation_registry=generation_registry,
             compaction_service=compaction_service,
         ),
-        "source_item_indexing_service": SourceItemIndexingService(
-            lifecycle=SourceItemLifecycle(session_factory=session_factory),
-            contents=DocumentContentService(
-                session_factory=session_factory,
-                file_storage=file_storage,
-                file_parser_factory=file_parser_factory,
-            ),
-            indexer=DocumentIndexer(
-                store=SQLiteIndexStore(session_factory=session_factory),
-                vector_db=fake_vector_db,
-                text_splitter=fake_text_splitter,
-                embedding=fake_embedding,
-                tokenize_for_index=fts_provider.tokenize_for_index,
-            ),
-        ),
+        "source_item_indexing_service": indexing,
         "web_crawl_sync_service": WebCrawlSyncService(
             session_factory=session_factory,
             crawler=crawler,
             html_parser=html_parser,
-            vector_db=fake_vector_db,
+            deletion=deletion,
         ),
         "rag_job_manager": RAGJobManager(),
     }

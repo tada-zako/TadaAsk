@@ -104,6 +104,7 @@ class SourceItemProcessStatus(str, enum.Enum):
     source_item 文档处理状态
     """
 
+    DELETING = "deleting"
     PENDING = "pending"
     PROCESSING = "processing"
     PAUSE_REQUESTED = "pause_requested"  # 请求暂停；业务逻辑中需要到下一个检查点处理

@@ -77,6 +77,14 @@ class SourceDeleteStorageError(Exception):
     pass
 
 
+class SourceItemMissingError(Exception):
+    """条目不存在或不属于指定来源"""
+
+
+class SourceItemDeletionError(RuntimeError):
+    """条目清理失败或最终状态无法确认"""
+
+
 class SourceItemDeleteConflictError(Exception):
     """SourceItem 当前状态不允许删除"""
 

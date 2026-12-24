@@ -9,7 +9,11 @@ import {
   type SourceUpdatePayload,
 } from "@/console/api/sources";
 import { translate as t } from "@/console/i18n";
-import { unwrapApiData } from "@/console/lib/api-result";
+import {
+  formatErrorWithReference,
+  readBackendErrorReference,
+} from "@/shared/api/error-reference";
+import { getApiErrorMessage, unwrapApiData } from "@/console/lib/api-result";
 import { normalizeOptionalText } from "@/console/lib/normalize";
 import { createSourceWorkspaceViewModel, toSourceRow } from "./source-mappers";
 import type {
@@ -133,14 +137,52 @@ export async function renameSourceItem(
   return unwrapApiData(data, error, t("sources.service.errors.renameItem"));
 }
 
+export class ItemDeletionError extends Error {
+  readonly phase: "busy" | "missing" | "failed" | "unknown";
+  constructor(phase: ItemDeletionError["phase"], message: string) {
+    super(message);
+    this.phase = phase;
+  }
+}
+
 // 删除知识库子项，触发向量/文件清理。
 export async function deleteSourceItem(
   sourceUid: string,
   sourceItemUid: string,
 ): Promise<SourceItemDeleteResponse> {
-  const { data, error } = await sourceApi.deleteItem(sourceUid, sourceItemUid);
-
-  return unwrapApiData(data, error, t("sources.service.errors.deleteItem"));
+  const { data, error, response } = await sourceApi.deleteItem(
+    sourceUid,
+    sourceItemUid,
+  );
+  if (response.status === 200 && data) return data;
+  const reference = readBackendErrorReference(error, response);
+  if (response.status === 404)
+    throw new ItemDeletionError(
+      "missing",
+      formatErrorWithReference(
+        t("sources.service.deletion.missing"),
+        reference,
+      ),
+    );
+  if (response.status === 409)
+    throw new ItemDeletionError(
+      "busy",
+      formatErrorWithReference(t("sources.service.deletion.busy"), reference),
+    );
+  if (response.ok || response.status === 408 || response.status === 504)
+    throw new ItemDeletionError(
+      "unknown",
+      formatErrorWithReference(
+        t("sources.service.deletion.unknown"),
+        reference,
+      ),
+    );
+  throw new ItemDeletionError(
+    "failed",
+    t("sources.service.deletion.failed", {
+      reason: getApiErrorMessage(error, t("sources.service.errors.deleteItem")),
+    }),
+  );
 }
 
 // 通过鉴权 API 获取文件 Blob，并使用一次性 Object URL 触发下载。

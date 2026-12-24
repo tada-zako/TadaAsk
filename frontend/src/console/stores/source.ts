@@ -2,6 +2,7 @@ import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 
 import { translate as t } from "@/console/i18n";
+import { ItemDeletionError } from "@/console/services/sources/source-actions";
 import { getErrorMessage } from "@/console/lib/api-result";
 import {
   createSource as createSourceRequest,
@@ -28,12 +29,18 @@ import {
 import type {
   IngestPausedResponse,
   SourceDeleteResponse,
-  SourceItemDeleteResponse,
   SourceItemProcessStatus,
   SourceItemRead,
   SourceRead,
   SourceUpdatePayload,
 } from "@/console/api/sources";
+
+type ItemDeletion = {
+  sourceUid: string;
+  title: string;
+  phase: "pending" | ItemDeletionError["phase"];
+  error?: string;
+};
 
 type SourceItemsByUid = Record<string, SourceItemRead[]>;
 type SourceJobsByUid = Record<string, SourceJobViewModel[]>;
@@ -54,6 +61,7 @@ export const useSourceStore = defineStore("console-source", () => {
   // TODO: MVP 可以接受，未来可能需要定期清理
   const itemsBySourceUid = ref<SourceItemsByUid>({});
 
+  const deletionByItemUid = ref<Record<string, ItemDeletion>>({});
   const activeJobsBySourceUid = ref<SourceJobsByUid>({});
   const isLoading = ref(false);
   const isMutating = ref(false);
@@ -212,8 +220,9 @@ export const useSourceStore = defineStore("console-source", () => {
           getSourceItems(sourceUid).map((item) => [item.uid, item]),
         );
         const unchanged = (uid: string) =>
+          !isDeleting(uid) &&
           getSourceItems(sourceUid).find((item) => item.uid === uid) ===
-          before.get(uid);
+            before.get(uid);
 
         const pausedItems = await pauseSourceItemsRequest(
           sourceUid,
@@ -285,21 +294,72 @@ export const useSourceStore = defineStore("console-source", () => {
     );
   }
 
-  async function deleteItem(
-    sourceUid: string,
-    sourceItemUid: string,
-  ): Promise<SourceItemDeleteResponse> {
-    return await withMutation(
-      t("sources.service.errors.deleteItem"),
-      async () => {
-        const response = await deleteSourceItemRequest(
-          sourceUid,
-          sourceItemUid,
-        );
-        removeSourceItemFromState(sourceUid, sourceItemUid);
-        return response;
-      },
-    );
+  function isDeleting(uid: string) {
+    const phase = deletionByItemUid.value[uid]?.phase;
+    return phase === "pending" || phase === "busy" || phase === "unknown";
+  }
+
+  function dismissDeletion(uid: string) {
+    if (isDeleting(uid)) {
+      delete deletionByItemUid.value[uid].error;
+    } else {
+      delete deletionByItemUid.value[uid];
+    }
+  }
+
+  function registerDeletion(sourceUid: string, uid: string) {
+    const previous = deletionByItemUid.value[uid];
+    const item = getSourceItems(sourceUid).find((item) => item.uid === uid);
+    deletionByItemUid.value[uid] = {
+      sourceUid,
+      title: item?.title ?? previous?.title ?? uid,
+      phase: "pending",
+      error: previous?.error,
+    };
+  }
+
+  // 整批先登记，切页或单项失败不影响剩余请求
+  async function deleteItems(sourceUid: string, uids: string[]) {
+    const targets = [...new Set(uids)].filter((uid) => !isDeleting(uid));
+    for (const uid of targets) registerDeletion(sourceUid, uid);
+    for (const uid of targets) {
+      try {
+        await performDeletion(sourceUid, uid);
+      } catch {
+        // 单条错误已登记，继续处理其余条目
+      }
+    }
+  }
+
+  async function deleteItem(sourceUid: string, uid: string) {
+    if (isDeleting(uid))
+      throw new ItemDeletionError("busy", t("sources.service.deletion.busy"));
+    registerDeletion(sourceUid, uid);
+    return performDeletion(sourceUid, uid);
+  }
+
+  async function performDeletion(sourceUid: string, uid: string) {
+    const deletion = deletionByItemUid.value[uid];
+    try {
+      const response = await deleteSourceItemRequest(sourceUid, uid);
+      removeSourceItemFromState(sourceUid, uid);
+      delete deletionByItemUid.value[uid];
+      return response;
+    } catch (error) {
+      const failure =
+        error instanceof ItemDeletionError
+          ? error
+          : new ItemDeletionError(
+              "unknown",
+              t("sources.service.deletion.unknown"),
+            );
+      deletionByItemUid.value[uid] = {
+        ...deletion,
+        phase: failure.phase,
+        error: failure.message,
+      };
+      throw failure;
+    }
   }
 
   async function downloadItem(
@@ -477,6 +537,10 @@ export const useSourceStore = defineStore("console-source", () => {
     activeJobsBySourceUid,
     createSource,
     deleteItem,
+    deleteItems,
+    deletionByItemUid,
+    dismissDeletion,
+    isDeleting,
     deleteSource,
     downloadItem,
     errorMessage,

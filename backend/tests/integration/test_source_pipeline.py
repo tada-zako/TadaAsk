@@ -11,7 +11,6 @@ from app.db.models import DocumentChunk, DocumentContent
 from app.db.schemas import SourceCreate
 from app.rag.search import HybridSearchOptions, SearchSourceRef
 from app.services.sources import (
-    SourceItemService,
     SourceItemUploadService,
     SourceService,
 )
@@ -116,19 +115,9 @@ async def test_local_file_source_pipeline_indexes_searches_and_cleans_up(
     assert [result.source_item_id for result in results.hits] == [indexed_item.id]
 
     # ----- 测试 SourceItem 清理逻辑 -----
-    async with session_factory() as session:
-        source_to_delete, item_to_delete = await SourceCRUD(
-            session
-        ).get_source_and_item_by_uid(
-            source_uid=source.uid,
-            source_item_uid=item_uid,
-        )
-        deletion = await SourceItemService(
-            source_crud=SourceCRUD(session),
-            vector_db=fake_vector_db,
-            file_storage=file_storage,
-        ).delete_source_item(source=source_to_delete, source_item=item_to_delete)
-        await session.commit()
+    deletion = await runtime_overrides[
+        "source_item_deletion_service"
+    ].delete_source_item(source_uid=source.uid, source_item_uid=item_uid)
 
     assert deletion.deleted_vector_count == len(chunks)
     assert deletion.file_deleted

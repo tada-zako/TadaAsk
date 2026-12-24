@@ -62,7 +62,7 @@ def _to_index_event(
 
 
 def _skipped_event(
-    source_uid: str, source_item_uid: str, status: SourceItemProcessStatus
+    source_uid: str, source_item_uid: str, status: SourceItemProcessStatus | None
 ) -> RAGSyncEvent:
     return RAGSyncEvent(
         event=RAGSyncEventType.ITEM_SKIPPED,
@@ -70,7 +70,9 @@ def _skipped_event(
         source_item_uid=source_item_uid,
         source_item_status=status,
         ingest_stage=IngestStage.SKIPPED,
-        message=f"Document skipped due to status: {status}",
+        message="Document no longer exists before claim"
+        if status is None
+        else f"Document skipped due to status: {status}",
     )
 
 
@@ -85,6 +87,18 @@ class SourceItemIndexingService:
         repr=False,
         compare=False,
     )
+
+    _running: dict[str, asyncio.Event] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    async def wait_for_item(self, uid: str) -> None:
+        """仅等待本实例中该 UID 当前的索引任务停写，无任务时立即返回
+
+        不取消任务，也不阻止后续任务启动。删除方须先提交 DELETING 阻止新的索引认领。
+        """
+        if (done := self._running.get(uid)) is not None:
+            await done.wait()
 
     async def request_pause_ingest(
         self, *, source_uid: str, source_item_uids: list[str]
@@ -164,6 +178,8 @@ class SourceItemIndexingService:
                     source_uid=source_uid,
                     source_item_uid=source_item_uid,
                 ):
+                    # 领取前登记，删除方提交状态后即可等待本次写入退出
+                    done = self._running[source_item_uid] = asyncio.Event()
                     try:
                         async for event in self._process_single_document(
                             source_uid=source_uid,
@@ -172,6 +188,9 @@ class SourceItemIndexingService:
                         ):
                             await queue.put(event)
                     finally:
+                        if self._running.get(source_item_uid) is done:
+                            del self._running[source_item_uid]
+                        done.set()
                         await queue.put(WorkerDone(source_item_uid=source_item_uid))
 
         counters = RAGSyncCounters()

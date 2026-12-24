@@ -1,6 +1,6 @@
 from typing import Sequence
 
-from sqlalchemy import func, insert, literal, select, update
+from sqlalchemy import delete, func, insert, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Source, SourceItem, DocumentContent, DocumentChunk
@@ -214,16 +214,35 @@ class SourceCRUD:
         await self.session.flush()  # 获取新数据项的完整字段
         return new_items
 
-    async def delete_source_item_by_id(self, item_id: int) -> bool:
-        """根据数据项 ID 删除数据项，返回是否删除成功"""
-        result = await self.session.execute(
-            select(SourceItem).where(SourceItem.id == item_id)
+    async def claim_source_item_for_deletion(
+        self,
+        *,
+        source_uid: str,
+        source_item_uid: str,
+    ) -> bool:
+        stmt = update(SourceItem).where(
+            SourceItem.source_id
+            == select(Source.id).where(Source.uid == source_uid).scalar_subquery(),
+            SourceItem.uid == source_item_uid,
         )
-        item = result.scalars().first()
-        if item:
-            await self.session.delete(item)
-            return True
-        return False
+        result = await self.session.execute(
+            stmt.values(status=SourceItemProcessStatus.DELETING)
+        )
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
+    async def finish_source_item_deletion(
+        self, *, source_uid: str, source_item_uid: str, item_id: int
+    ) -> bool:
+        result = await self.session.execute(
+            delete(SourceItem).where(
+                SourceItem.source_id
+                == select(Source.id).where(Source.uid == source_uid).scalar_subquery(),
+                SourceItem.uid == source_item_uid,
+                SourceItem.id == item_id,
+                SourceItem.status == SourceItemProcessStatus.DELETING,
+            )
+        )
+        return result.rowcount == 1  # type: ignore[attr-defined]
 
     async def list_source_items_by_source_id(
         self, *, source_id: int, limit: int = 15, offset: int = 0
@@ -303,16 +322,23 @@ class SourceCRUD:
         source_item: SourceItem,
         title: str,
         filename: str | None = None,
-    ) -> SourceItem:
+    ) -> SourceItem | None:
         """更新数据项展示名称，不改变 storage_key 或物理文件"""
-        source_item.title = title
+        values = {"title": title}
         if filename is not None:
-            # local file 类型 source 额外修改 filename 字段
-            source_item.filename = filename
-
-        await self.session.flush()
-        # updated_at 由数据库/SQL 表达式更新，返回前显式刷新避免 Pydantic 触发 async lazy load。
-        await self.session.refresh(source_item, attribute_names=["updated_at"])
+            values["filename"] = filename
+        result = await self.session.execute(
+            update(SourceItem)
+            .where(
+                SourceItem.id == source_item.id,
+                SourceItem.uid == source_item.uid,
+                SourceItem.status != SourceItemProcessStatus.DELETING,
+            )
+            .values(**values)
+        )
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            return None
+        await self.session.refresh(source_item)
         return source_item
 
     async def request_pause_for_items(
@@ -410,6 +436,7 @@ class SourceCRUD:
         self,
         *,
         source_item_id: int,
+        source_item_uid: str,
         item_hash: str,
         allowed: Sequence[SourceItemProcessStatus],
         values: dict[str, object],
@@ -418,6 +445,7 @@ class SourceCRUD:
             update(SourceItem)
             .where(
                 SourceItem.id == source_item_id,
+                SourceItem.uid == source_item_uid,
                 SourceItem.item_hash == item_hash,
                 SourceItem.status.in_(allowed),
             )
