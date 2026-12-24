@@ -932,6 +932,15 @@ export const en = {
         originUnknown: "No origin",
       },
       jobs: {
+        reindex: "Reindex",
+        ingestActive: "Wait for indexing to finish before crawling.",
+        indexBlocked: "Wait for the crawl to finish before indexing.",
+        resumeBlocked: "Wait for the crawl to finish before resuming indexing.",
+        crawlBlocked: "A crawl is already running for this source.",
+        unknown: "Start unconfirmed. Checking job status.",
+        skipped: "All requested items were skipped.",
+        active: "Active indexing and resume jobs: {count}",
+        refresh: "Refresh status",
         syncStarted: "Sync job started.",
       },
       dates: {

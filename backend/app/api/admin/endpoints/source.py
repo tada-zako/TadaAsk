@@ -48,6 +48,7 @@ from app.core.constants import (
     RAGJobType,
 )
 from app.core.exceptions import (
+    RAGJobConflictError,
     IngestSourceMissing,
     SourceCreateStorageError,
     SourceCreateValidationError,
@@ -66,6 +67,32 @@ MAX_INGEST_SOURCE_ITEMS = 10  # 每次 ingest 的最大数据项数量
 
 
 router = APIRouter()
+
+
+async def _start_job(manager: RAGJobManagerDeps, **kwargs):
+    try:
+        return await manager.start_job(**kwargs)
+    except RAGJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _job_conflicts(*reasons: str) -> dict:
+    return {
+        409: {
+            "description": "同来源任务冲突",
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["detail"],
+                        "properties": {
+                            "detail": {"type": "string", "enum": list(reasons)}
+                        },
+                    }
+                }
+            },
+        }
+    }
 
 
 # ===============================
@@ -268,7 +295,7 @@ ValidSourceDeps = Annotated[Source, Depends(valid_source)]
 
 
 def _source_rag_active_group(source_uid: str) -> str:
-    """同一个 source 的 RAG 后台任务互斥。"""
+    """同来源的抓取互斥和条目分配共用分组"""
     return f"source_rag:{source_uid}"
 
 
@@ -566,6 +593,7 @@ async def get_web_crawl_config(
     "/{source_uid}/crawl/sync",
     response_model=RAGJobStartResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    responses=_job_conflicts("source_crawl_active", "source_ingest_active"),
 )
 async def sync_web_crawl(
     source: Annotated[Source, Depends(valid_web_crawl_source)],
@@ -593,7 +621,8 @@ async def sync_web_crawl(
         ):
             yield event
 
-    job = await rag_job_manager.start_job(
+    job = await _start_job(
+        rag_job_manager,
         job_type=RAGJobType.WEB_CRAWL_SYNC,
         source_uid=source_uid,
         active_group=_source_rag_active_group(source_uid),
@@ -607,6 +636,7 @@ async def sync_web_crawl(
     "/{source_uid}/document/indexing",
     response_model=RAGJobStartResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    responses=_job_conflicts("source_crawl_active"),
 )
 async def indexing_documents(
     source_uid: Annotated[str, Depends(valid_source_uid)],
@@ -621,15 +651,17 @@ async def indexing_documents(
     创建 index 任务
     """
 
-    async def run_indexing(_):
+    async def run_indexing(job):
         """文档 indexing service 封装函数；兼容 job manager 调用"""
         async for event in source_item_indexing_service.ingest_source_items(
             source_uid=source_uid,
             source_item_uids=source_item_uids,
+            skip_uids=set(job.source_item_uids) - job.unfinished_item_uids,
         ):
             yield event
 
-    job = await rag_job_manager.start_job(
+    job = await _start_job(
+        rag_job_manager,
         job_type=RAGJobType.INDEXING,
         source_uid=source_uid,
         source_item_uids=source_item_uids,
@@ -705,6 +737,7 @@ async def pause_ingest(
     "/{source_uid}/document/resume",
     response_model=RAGJobStartResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    responses=_job_conflicts("source_crawl_active"),
 )
 async def resume_ingest(
     source_uid: Annotated[str, Depends(valid_source_uid)],
@@ -732,15 +765,17 @@ async def resume_ingest(
 
     source_item_uids = [item.uid for item in source_items]
 
-    async def run_resume(_):
+    async def run_resume(job):
         """文档 resume service 封装函数；兼容 job manager 调用"""
         async for event in source_item_indexing_service.resume_source_items(
             source_uid=source_uid,
             source_item_uids=source_item_uids,
+            skip_uids=set(job.source_item_uids) - job.unfinished_item_uids,
         ):
             yield event
 
-    job = await rag_job_manager.start_job(
+    job = await _start_job(
+        rag_job_manager,
         job_type=RAGJobType.RESUME_INGEST,
         source_uid=source_uid,
         source_item_uids=source_item_uids,

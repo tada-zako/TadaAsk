@@ -11,12 +11,33 @@ import { unwrapApiData } from "@/console/lib/api-result";
 import { toSourceJobViewModel } from "./source-mappers";
 import type { SourceJobViewModel } from "./source-types";
 
+export class JobStartConflict extends Error {}
+
+function checkConflict(
+  response: Response,
+  error: unknown,
+  action: "crawl" | "index" | "resume",
+) {
+  if (
+    response.status !== 409 ||
+    !error ||
+    typeof error !== "object" ||
+    !("detail" in error)
+  )
+    return;
+  if (error.detail === "source_ingest_active" && action === "crawl")
+    throw new JobStartConflict(t("sources.service.jobs.ingestActive"));
+  if (error.detail === "source_crawl_active")
+    throw new JobStartConflict(t("sources.service.jobs." + action + "Blocked"));
+}
+
 // 触发 web_crawl 类型知识库的抓取同步任务。
 export async function syncWebCrawlSource(
   sourceUid: string,
 ): Promise<RAGJobStartResponse> {
-  const { data, error } = await sourceApi.syncWebCrawl(sourceUid);
+  const { data, error, response } = await sourceApi.syncWebCrawl(sourceUid);
 
+  checkConflict(response, error, "crawl");
   return unwrapApiData(data, error, t("sources.service.errors.syncWebCrawl"));
 }
 
@@ -25,11 +46,12 @@ export async function indexSourceItems(
   sourceUid: string,
   sourceItemUids: string[],
 ): Promise<RAGJobStartResponse> {
-  const { data, error } = await sourceApi.indexDocuments(
+  const { data, error, response } = await sourceApi.indexDocuments(
     sourceUid,
     sourceItemUids,
   );
 
+  checkConflict(response, error, "index");
   return unwrapApiData(data, error, t("sources.service.errors.indexItems"));
 }
 
@@ -51,11 +73,12 @@ export async function resumeSourceItems(
   sourceUid: string,
   sourceItemUids: string[],
 ): Promise<RAGJobStartResponse> {
-  const { data, error } = await sourceApi.resumeIngest(
+  const { data, error, response } = await sourceApi.resumeIngest(
     sourceUid,
     sourceItemUids,
   );
 
+  checkConflict(response, error, "resume");
   return unwrapApiData(data, error, t("sources.service.errors.resumeItems"));
 }
 

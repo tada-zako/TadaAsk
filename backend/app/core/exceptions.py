@@ -1,6 +1,10 @@
 from app.core.constants import SourceItemProcessStatus
 
 
+class RAGJobConflictError(Exception):
+    """同来源存在互斥的抓取或索引任务"""
+
+
 class IngestClaimConflictError(Exception):
     """条目状态或内容已变化，当前领取快照无法继续用于索引或发布"""
 

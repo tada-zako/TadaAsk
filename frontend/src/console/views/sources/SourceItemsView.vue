@@ -25,6 +25,10 @@ const sourceStore = useSourceStore();
 const { errorMessage, isLoading, isMutating } = storeToRefs(sourceStore);
 const sourceUid = computed(() => String(route.params.sourceUid ?? ""));
 const {
+  activeJobs,
+  ingestCount,
+  notice,
+  refreshError,
   clearSourceRuntimeState,
   deleteItems,
   deleteSource,
@@ -104,6 +108,7 @@ async function loadWorkspace(uid: string): Promise<void> {
   }
 
   await loadSourceItemsWorkspace();
+  if (uid !== sourceUid.value || refreshError.value) return;
 
   if (!source.value || !getSourceItemsRouteName(source.value.sourceType)) {
     await router.replace({ name: "sources" });
@@ -208,6 +213,7 @@ function badgeClass(tone: SourceTone): string {
       <!-- search + source items 创建按钮 -->
       <SourceItemsToolbar
         v-model:search-query="searchQuery"
+        :has-active-jobs="activeJobs.length > 0"
         :is-mutating="isMutating"
         :source="source"
         :source-type="toolbarSourceType"
@@ -218,12 +224,25 @@ function badgeClass(tone: SourceTone): string {
       />
     </header>
 
+    <div class="flex items-center gap-3 text-sm">
+      <span>{{
+        t("sources.service.jobs.active", { count: ingestCount })
+      }}</span>
+      <button
+        type="button"
+        class="underline"
+        @click="loadSourceItemsWorkspace()"
+      >
+        {{ t("sources.service.jobs.refresh") }}
+      </button>
+      <span role="status">{{ notice }}</span>
+    </div>
     <!-- 错误展示 -->
     <p
-      v-if="errorMessage"
+      v-if="refreshError || errorMessage"
       class="rounded-(--console-radius-md) border border-red-400/25 bg-red-400/10 px-3 py-2 text-sm text-red-100"
     >
-      {{ errorMessage }}
+      {{ refreshError || errorMessage }}
     </p>
 
     <!-- web crawl 进度展示 -->

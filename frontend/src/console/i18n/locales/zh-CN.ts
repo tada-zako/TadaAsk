@@ -892,6 +892,15 @@ export const zhCN: typeof en = {
         originUnknown: "无来源",
       },
       jobs: {
+        reindex: "重新索引",
+        ingestActive: "当前来源正在索引，请等待索引结束后再抓取。",
+        indexBlocked: "当前来源正在抓取网页，请等待抓取结束后再索引。",
+        resumeBlocked: "当前来源正在抓取网页，请等待抓取结束后再恢复索引。",
+        crawlBlocked: "当前来源已有抓取任务正在运行，无需重复启动。",
+        unknown: "启动结果未确认，正在查询任务状态。",
+        skipped: "本次所有条目均已跳过",
+        active: "活跃索引与恢复任务 {count} 个",
+        refresh: "刷新状态",
         syncStarted: "同步任务已启动。",
       },
       dates: {

@@ -94,6 +94,8 @@ describe("source store", () => {
     ] as never);
     vi.mocked(indexSourceItems).mockResolvedValue({
       jobUid: "job-index",
+      jobType: "indexing",
+      sourceItemUids: ["item-1", "item-2"],
       sourceUid: "source-1",
       status: "queued",
     } as never);
@@ -102,6 +104,8 @@ describe("source store", () => {
     ] as never);
     vi.mocked(resumeSourceItems).mockResolvedValue({
       jobUid: "job-resume",
+      jobType: "resume_ingest",
+      sourceItemUids: ["item-1"],
       sourceUid: "source-1",
       status: "queued",
     } as never);
@@ -109,17 +113,17 @@ describe("source store", () => {
 
     await store.uploadItems("source-1", []);
     await store.indexItems("source-1", ["item-1", "item-2"]);
-    expect(store.getSource("source-1")?.status).toBe("processing");
+    expect(store.getSource("source-1")?.status).toBe("pending");
     expect(store.getSourceItems("source-1")).toMatchObject([
-      { uid: "item-1", title: "updated", status: "processing" },
-      { uid: "item-2", status: "processing" },
+      { uid: "item-1", title: "updated", status: "completed" },
+      { uid: "item-2", status: "pending" },
       { uid: "item-3", status: "pending" },
     ]);
 
     await store.pauseItems("source-1", ["item-1"]);
     expect(store.getSourceItems("source-1")[0]?.status).toBe("paused");
     await store.resumeItems("source-1", ["item-1"]);
-    expect(store.getSourceItems("source-1")[0]?.status).toBe("processing");
+    expect(store.getSourceItems("source-1")[0]?.status).toBe("paused");
     expect(
       store.activeJobsBySourceUid["source-1"].map((job) => job.jobUid),
     ).toEqual(["job-index", "job-resume"]);

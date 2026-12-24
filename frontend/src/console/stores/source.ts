@@ -163,22 +163,26 @@ export const useSourceStore = defineStore("console-source", () => {
     );
   }
 
-  async function syncWebCrawl(sourceUid: string): Promise<SourceJobViewModel> {
+  async function syncWebCrawl(
+    sourceUid: string,
+    signal?: AbortSignal,
+  ): Promise<SourceJobViewModel> {
     return await withMutation(
       t("sources.service.errors.syncWebCrawl"),
       async () => {
         const response = await syncWebCrawlSource(sourceUid);
         const job = toSourceJobViewModel(response);
-        patchSourceStatus(sourceUid, "processing");
-        upsertActiveJob(job);
+        if (!signal?.aborted) upsertActiveJob(job);
         return job;
       },
+      signal,
     );
   }
 
   async function indexItems(
     sourceUid: string,
     sourceItemUids: string[],
+    signal?: AbortSignal,
   ): Promise<SourceJobViewModel> {
     return await withMutation(
       t("sources.service.errors.indexItems"),
@@ -188,11 +192,10 @@ export const useSourceStore = defineStore("console-source", () => {
           sourceItemUids,
         );
         const job = toSourceJobViewModel(response);
-        markSourceItemsStatus(sourceUid, sourceItemUids, "processing");
-        patchSourceStatus(sourceUid, "processing");
-        upsertActiveJob(job);
+        if (!signal?.aborted) upsertActiveJob(job);
         return job;
       },
+      signal,
     );
   }
 
@@ -246,6 +249,7 @@ export const useSourceStore = defineStore("console-source", () => {
   async function resumeItems(
     sourceUid: string,
     sourceItemUids: string[],
+    signal?: AbortSignal,
   ): Promise<SourceJobViewModel> {
     return await withMutation(
       t("sources.service.errors.resumeItems"),
@@ -255,11 +259,10 @@ export const useSourceStore = defineStore("console-source", () => {
           sourceItemUids,
         );
         const job = toSourceJobViewModel(response);
-        markSourceItemsStatus(sourceUid, sourceItemUids, "processing");
-        patchSourceStatus(sourceUid, "processing");
-        upsertActiveJob(job);
+        if (!signal?.aborted) upsertActiveJob(job);
         return job;
       },
+      signal,
     );
   }
 
@@ -430,21 +433,6 @@ export const useSourceStore = defineStore("console-source", () => {
     activeJobsBySourceUid.value = next;
   }
 
-  function markSourceItemsStatus(
-    sourceUid: string,
-    sourceItemUids: string[],
-    status: SourceItemProcessStatus,
-  ): void {
-    const targetUids = new Set(sourceItemUids);
-
-    setSourceItems(
-      sourceUid,
-      getSourceItems(sourceUid).map((item) =>
-        targetUids.has(item.uid) ? { ...item, status } : item,
-      ),
-    );
-  }
-
   async function withLoading<T>(
     fallbackMessage: string,
     task: () => Promise<T>,
@@ -470,6 +458,7 @@ export const useSourceStore = defineStore("console-source", () => {
   async function withMutation<T>(
     fallbackMessage: string,
     task: () => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     isMutating.value = true;
     errorMessage.value = null;
@@ -477,7 +466,7 @@ export const useSourceStore = defineStore("console-source", () => {
     try {
       return await task();
     } catch (error) {
-      errorMessage.value = getErrorMessage(error, fallbackMessage);
+      if (!signal) errorMessage.value = getErrorMessage(error, fallbackMessage);
       throw error;
     } finally {
       isMutating.value = false;

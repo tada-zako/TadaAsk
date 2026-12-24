@@ -16,7 +16,7 @@ from app.rag.indexing import IndexTarget
 from .models import IngestClaim
 
 
-CLAIMABLE_STATUSES = (Status.PENDING, Status.PAUSED, Status.FAILED)
+CLAIMABLE_STATUSES = (Status.PENDING, Status.PAUSED, Status.FAILED, Status.COMPLETED)
 ACTIVE_STATUSES = (Status.PROCESSING, Status.PAUSE_REQUESTED)
 
 

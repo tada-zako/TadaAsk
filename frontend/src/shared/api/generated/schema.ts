@@ -3167,6 +3167,18 @@ export interface operations {
                     "application/json": components["schemas"]["RAGJobStartResponse"];
                 };
             };
+            /** @description 同来源任务冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        detail: "source_crawl_active" | "source_ingest_active";
+                    };
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -3201,6 +3213,18 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RAGJobStartResponse"];
+                };
+            };
+            /** @description 同来源任务冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        detail: "source_crawl_active";
+                    };
                 };
             };
             /** @description Validation Error */
@@ -3324,6 +3348,18 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RAGJobStartResponse"];
+                };
+            };
+            /** @description 同来源任务冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        detail: "source_crawl_active";
+                    };
                 };
             };
             /** @description Validation Error */
