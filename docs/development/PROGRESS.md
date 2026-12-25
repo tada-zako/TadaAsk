@@ -1,12 +1,26 @@
 # TadaAsk 后端架构升级进度
 
-**P3.6 已通过人工复审，在 `codex/fix-source-item-deletion` 本地正式收尾。** 未推送或合并。P4、P5 未开始。
+**P1 至 P3.6 已合入 `main@f8ddaf83`。P4 方案已确认，等待独立执行会话实施。** P5 尚未迁移。以下核对基于本地 Git 和源码，历史测试结果保留在对应交付记录中。
 
 ## 下一会话从这里开始
 
-1. 先读 [AGENTS.md](../../AGENTS.md) 和 [PLAN.md](PLAN.md)，核对 `git status -sb --untracked-files=all` 和最近提交。P3.6 最终行为见 [复审补充结论](PLAN.md#p36-复审补充结论)。
-2. 下一阶段设计 P4 的 RAGRuntime 最小接口，明确自行创建和借用 AppResources 时的资源所有权及生命周期。
-3. P3.6 包含 `main..codex/fix-rag-jobs`（A、B）和 `codex/fix-rag-jobs..codex/fix-source-item-deletion`（C）。前后端同步升级。回退前停止新删除，用新版按原 UID 处理遗留条目，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。整源竞争和跨域显式续接仍[独立评估](PLAN.md#独立评估不随-p36-实施)。
+1. 先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [PLAN.md 的关键决策](PLAN.md#关键决策及理由)、[会话规范](PLAN.md#异步会话与事务规范)及 [P4 完整方案](PLAN.md#p4-与-p5)。执行 `git status -sb --untracked-files=all` 和 `git log -8 --oneline --decorate`。规划开始时 `main` 与本地 `origin/main` 同指 `f8ddaf83`，已有 `AGENTS.md` 和 `PLAN.md` 工作区改动，保留用户内容。
+2. 获得实施指令后，按 [P4 实施与验收](PLAN.md#p4-实施与验收)新增 `backend/app/rag/runtime.py` 和 `backend/tests/integration/test_rag_runtime.py`。用户已确认两种资源入口、由独立调用方准备目标及发布、P5 再迁移 Web 和 Benchmark，已授权执行会话新增覆盖独立读写及资源归属的少量离线测试。
+3. 完成定向检查和独立进程读写后，在本文件记录实际结果。P4 不修改 Web、评测、测试夹具或原有读写逻辑。未获明确指令不提交、不推送。
+
+## P4 规划核对
+
+| 阶段 | 在 `f8ddaf83` 核对到的行为 |
+| --- | --- |
+| P1、P2、P3 | [资源入口](../../backend/app/resources.py)已统一数据库、文件与向量存储的生命周期。[混合检索](../../backend/app/rag/search/hybrid.py)和[文档索引](../../backend/app/rag/indexing/indexer.py)均可单独调用，Web 与评测已经复用同一实现。 |
+| P3.5 | [业务索引服务](../../backend/app/services/indexing/source_item_indexing.py)分别调用生命周期、正文准备和索引器。调用方在正常消费完进度后才尝试发布，[详情读取](../../backend/app/rag/storage/sqlite_search.py)复核完成状态。会话工厂组合写法扫描无匹配。评测[建库](../../backend/benchmarks/rag/runner/tadaask.py)仍在事务内调用创建来源和上传，涉及外部存储，留到 P5 评估。 |
+| P3.6 A、B | PR #22 合入 `d960de72`。[任务管理器](../../backend/app/services/jobs/rag_job_manager.py)按同源任务裁决抓取互斥、分配未完成条目，队列溢出只关闭该订阅。索引服务实例共享 5 个名额。[控制台](../../frontend/src/console/composables/sources/useSourceItemsRuntime.ts)按任务订阅，断流回查并共用定时器。 |
+| P3.6 C 及收尾 | PR #23 合入 `f8ddaf83`，含最终复审 `bfa8b15b`。[网页清理](../../backend/app/services/sources/web_crawl.py)按完整 URL 配置选取候选，和手动请求共用[删除服务](../../backend/app/services/sources/deletion.py)。提交删除状态后等待本条目停写，再读清单并清理。[管理员鉴权](../../backend/app/api/admin/endpoints/auth.py)使用短会话，[控制台 Store](../../frontend/src/console/stores/source.ts)逐条记录删除结果。 |
+| P4、P5 | 尚无 `RAGRuntime`。[Web](../../backend/app/main.py)、[评测适配器](../../backend/benchmarks/rag/runner/tadaask.py)和[测试夹具](../../backend/tests/conftest.py)仍各自组装组件。现有集成测试不经过新入口，且夹具在导入时加载 `app.main`，需另用独立进程证明无需 Web。 |
+
+本次仅核对合并记录、源码和现有测试内容，更新两份交接文档。未改代码或测试，未执行应用、测试、迁移、模型调用或 API 生成。下文通过记录均为历史证据，不能作为 P4 验收结果。
+
+**P3.6 历史记录的适用范围。** 最终行为见 [复审补充结论](PLAN.md#p36-复审补充结论)。前后端同步升级。回退前停止新删除，用新版按原 UID 处理遗留条目，确认 `SELECT COUNT(*) FROM source_items WHERE status = 'DELETING'` 为零。整源竞争和跨域显式续接仍[独立评估](PLAN.md#独立评估不随-p36-实施)。
 
 ## P3.6 最终复审
 
@@ -122,8 +136,8 @@ P3.5 评审收尾未涉及前端或 API 结构变更，未运行前端、全量�
 | P2 混合检索 | PR #20 合入 `d28beb24`。[HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测复用。20 项定向非 Live 测试通过，四条执行路径的顺序、分数和扩展次数一致，已对照空范围、越界过滤、调试隔离、模型预算与 OpenAPI。 |
 | P3 索引构建 | 经人工评审，随 PR #21 合入 `ff08291c`。`4d12e158` 抽出 [DocumentIndexer](../../backend/app/rag/indexing/indexer.py)，`55969b1e` 接入 Service 与评测，`a468dd67` 清理旧路径，`4725dd04` 记录结果。32 项定向非 Live 测试、Smoke 10 条、Ruff 和 OpenAPI 对照通过。 |
 | P3.5 业务事务 | PR #21 合入 `ff08291c`，包含[主体交付](#p35-主体交付与基线)和[评审收尾](#p35-评审收尾结果)两项修复。 |
-| P3.6 独立修复 | [待办与复现证据](#待办与复现证据)记录请求冲突、SSE 退出及删除竞争的原始证据。首版及收尾已在本地交付，删除优先级和失败反馈见[收尾交付](#p36-收尾交付)。 |
-| P4 / P5 | [Web](../../backend/app/main.py) 与 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍重复装配，评测建库仍用 Service。先确定 `app/rag/` 内 `RAGRuntime` 的最小接口与资源所有权，再迁入两个调用方，对照 Web 契约和评测语义。 |
+| P3.6 独立修复 | PR #22、#23 已合并。[待办与复现证据](#待办与复现证据)保留修复前记录，最终行为见 [P3.6 最终复审](#p36-最终复审)。 |
+| P4 / P5 | [P4 接口与资源归属](PLAN.md#p4-最小接口与资源归属)已确定，尚未实施。P5 再接入 Web 和评测，对照 Web 契约和评测语义。 |
 
 ## P3.5 主体交付与基线
 
