@@ -6,7 +6,7 @@ from loguru import logger
 
 
 async def wait_for_storage[T](operation: Coroutine[Any, Any, T]) -> T:
-    """外层取消时仍等待已启动的存储操作退出，避免迟到的写入或删除"""
+    """外层取消时仍等待已启动的存储操作退出，避免清理或关闭资源时仍有读写"""
     task = asyncio.create_task(operation)
     try:
         return await asyncio.shield(task)

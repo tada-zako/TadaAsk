@@ -1,3 +1,5 @@
+import asyncio
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +18,7 @@ from app.ingestion.models import ParsedDocument, ParsedSection
 from app.rag.indexing import IndexStage, IndexTarget
 from app.rag.runtime import RAGRuntime
 from app.rag.search import HybridSearchOptions, SearchSourceRef
+from app.rag.storage import SQLiteSearchReader
 from app.resources import open_resources
 from tests.helpers import FakeEmbeddingProvider, FakeRerankProvider, FakeVectorDatabase
 
@@ -268,3 +271,89 @@ async def test_runtime_closes_resources_on_assembly_error(tmp_path: Path) -> Non
                 pytest.fail("装配失败时不应进入使用方代码")
         assert caught.value is error
         assert workspace.closed == ["vectors", "database"]
+
+
+@pytest.mark.parametrize("fts_failure", [False, True], ids=["cancel", "fts-error"])
+async def test_search_drains_active_queries_before_close(
+    tmp_path: Path, fts_failure: bool
+) -> None:
+    workspace = OfflineWorkspace(tmp_path)
+    loop = asyncio.get_running_loop()
+    started = {name: asyncio.Event() for name in ("first", "second")}
+    release = {name: threading.Event() for name in started}
+    finished = asyncio.Event()
+    closed_at_exit: dict[str, list[str]] = {}
+    error = RuntimeError("FTS failed")
+    fail_fts = asyncio.Event()
+
+    def query_collection(*, collection_name, **kwargs):
+        loop.call_soon_threadsafe(started[collection_name].set)
+        if release[collection_name].wait(timeout=10):
+            closed_at_exit[collection_name] = workspace.closed.copy()
+            loop.call_soon_threadsafe(finished.set)
+        return []
+
+    async def semantic_search(*args, **kwargs):
+        if fts_failure:
+            await fail_fts.wait()
+            raise error
+        return []
+
+    async def run_search():
+        async with RAGRuntime.open(
+            settings=workspace.settings, migrate=True
+        ) as runtime:
+            await runtime.searcher.search(
+                query="deployment",
+                sources=[
+                    SearchSourceRef(
+                        id=i, uid=name, collection_name=name, source_item_ids=[i]
+                    )
+                    for i, name in enumerate(["first", "second", "queued"], 1)
+                ],
+                options=HybridSearchOptions(
+                    mode=SearchMode.FAST, vector_search_concurrency=2
+                ),
+            )
+
+    with (
+        workspace.offline(),
+        patch.object(
+            workspace.vectors, "query_collection", side_effect=query_collection
+        ) as query,
+        patch.object(SQLiteSearchReader, "semantic_search", semantic_search),
+    ):
+        task = asyncio.create_task(run_search())
+        try:
+            async with asyncio.timeout(5):
+                for event in started.values():
+                    await event.wait()
+            if fts_failure:
+                fail_fts.set()
+            else:
+                task.cancel("search stopped")
+            done, _ = await asyncio.wait({task}, timeout=0.1)
+            assert not done
+            # 只放行一个查询，另一个仍占用向量库，排队来源不应再启动
+            release["first"].set()
+            await asyncio.wait_for(finished.wait(), timeout=5)
+            done, _ = await asyncio.wait({task}, timeout=0.1)
+            assert not done
+            assert workspace.closed == []
+            release["second"].set()
+            if fts_failure:
+                with pytest.raises(RuntimeError) as caught:
+                    await task
+                assert caught.value is error
+            else:
+                with pytest.raises(asyncio.CancelledError, match="search stopped"):
+                    await task
+            assert closed_at_exit == {"first": [], "second": []}
+            assert query.call_count == 2
+            assert workspace.closed == ["vectors", "database"]
+        finally:
+            fail_fts.set()
+            task.cancel()
+            for gate in release.values():
+                gate.set()
+            await asyncio.gather(task, return_exceptions=True)

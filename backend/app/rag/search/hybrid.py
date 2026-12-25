@@ -15,6 +15,7 @@ from app.rag.embedding import EmbeddingProvider
 from app.rag.fts import FTSResult
 from app.rag.query_expand import QueryExpander
 from app.rag.rerank import RerankProvider
+from app.utils.async_tasks import wait_for_storage
 from .models import (
     HybridSearchOptions,
     RawSearchConfidence,
@@ -79,21 +80,23 @@ class HybridSearch:
         async def query_one_source(source: SearchSourceRef) -> list[VectorQueryResult]:
             async with semaphore:
                 try:
-                    return await asyncio.to_thread(
-                        self.vector_db.query_collection,
-                        collection_name=source.collection_name,
-                        query_embedding=query_embedding,
-                        top_k=top_k,
-                        where={"source_item_id": {"$in": source.source_item_ids}},
+                    return await wait_for_storage(
+                        asyncio.to_thread(
+                            self.vector_db.query_collection,
+                            collection_name=source.collection_name,
+                            query_embedding=query_embedding,
+                            top_k=top_k,
+                            where={"source_item_id": {"$in": source.source_item_ids}},
+                        )
                     )
                 except Exception:
                     logger.warning("Skipping failed vector collection query")
                     return []
 
-        results = await asyncio.gather(
-            *(query_one_source(source) for source in sources)
-        )
-        return [item for group in results for item in group]
+        # 取消时一并停止排队任务，等所有在途查询退出后才允许调用方关闭向量库
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(query_one_source(source)) for source in sources]
+        return [item for task in tasks for item in task.result()]
 
     async def _recall(
         self,
