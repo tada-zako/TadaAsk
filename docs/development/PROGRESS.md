@@ -1,12 +1,21 @@
 # TadaAsk 后端架构升级进度
 
-**P4 已在 `codex/p4-rag-runtime` 完成离线验收。** P1 至 P3.6 已合入 `main@f8ddaf83`。P5 尚未迁移。
+**P4 和查询取消的独立修复已在 `codex/p4-rag-runtime` 完成离线验收。** P1 至 P3.6 已合入 `main@f8ddaf83`。P5 尚未迁移。
 
 ## 下一会话从这里开始
 
 1. 先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [PLAN.md](PLAN.md) 的关键决策与会话规范。PLAN 开头的待实施状态对应 P4 开工前，最新交付见下方记录。
-2. 下一项单独处理[查询取消](PLAN.md#查询取消的独立修复)。目前调用方收到取消时，向量查询线程仍可能在运行。新增专项用例前另行确认。
-3. 之后按 [P5 迁移边界](PLAN.md#p5-迁移边界)规划 Web 和评测接入，复核分词器共享、任务退出顺序、评测建库事务和结果对照。
+2. 按 [P5 迁移边界](PLAN.md#p5-迁移边界)规划 Web 和评测接入，复核分词器共享、任务退出顺序、评测建库事务和结果对照。取消检索后仍须等待检索任务退出再关闭工作区。
+
+## 查询取消的独立修复
+
+以 `9c0ac2c8` 为基线。修复前用两个阻塞的向量查询和一个排队来源复现[计划中的问题](PLAN.md#查询取消的独立修复)。主动取消和并行全文检索报错两项测试均失败，线程未放行时工作区上下文已退出。
+
+- `bd94fa01` 在 [HybridSearch](../../backend/app/rag/search/hybrid.py) 中为每个来源复用 `wait_for_storage`，由 `TaskGroup` 取消排队任务并等待在途查询。按来源顺序汇总结果，保留并发上限和单集合失败降级。Runtime 仅更新使用说明。仓库 AGENTS.md 同步记录已有的会话事务规范和本次验证的线程取消约束。
+- [两项集成用例](../../backend/tests/integration/test_rag_runtime.py)逐个放行查询，确认两个查询结束时资源均未关闭，第三个来源未启动。随后向量库、数据库依次各关闭一次，调用方收到带原消息的取消或同一个全文异常。[检索单测](../../backend/tests/unit/test_search.py)验证中间集合失败时其他来源仍按输入顺序返回。
+- 在 backend 执行 `uv run --no-sync pytest -q -m "not live" tests/unit/test_search.py tests/integration/test_rag_runtime.py tests/integration/test_chat_pipeline.py tests/integration/test_source_pipeline.py`，16 项通过。改动的 5 个 Python 文件已格式化，`ruff check app tests` 和 Git 差异检查通过，会话工厂组合写法扫描无匹配。
+- 临时 ASGI 演练通过管理员聊天 SSE 触发 Fast 检索。阻塞模拟向量查询后分别取消 HTTP 请求任务、设置生成取消事件。两条路径均等待放行，前者传出取消，后者返回 cancelled 事件，均未启动模型流且已注销生成任务。首次使用默认自适应模式时模拟模型缺少查询扩展响应，主动停止路径改用 Fast 验收。临时演练未纳入测试集。
+- 等待时间取决于底层查询，若存储持续阻塞，取消也会延迟。未验证真实网络断开、持久化 Chroma、真实模型或性能，未运行全量或 Live 测试。
 
 ## P4 独立运行与验收
 
