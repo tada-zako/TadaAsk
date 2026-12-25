@@ -1,3 +1,4 @@
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -17,7 +18,7 @@ from app.rag.search import (
     SearchResult,
     SearchSourceRef,
 )
-from app.rag import FTSResult, QueryExpander
+from app.rag import FTSResult, QueryExpander, VectorQueryResult
 from app.rag.storage import SQLiteSearchReader
 from app.rag.search.hybrid import RankedList
 from app.services.search.retrieval import RAGRetrievalService
@@ -131,6 +132,36 @@ def build_search_service(session_factory, vector_db, fts, rerank) -> HybridSearc
         embedding=FakeEmbeddingProvider(),
         rerank_provider=rerank,
     )
+
+
+async def test_vector_search_preserves_source_order_across_collection_failure() -> None:
+    last_started = threading.Event()
+
+    class MixedVectorDB(FakeVectorDatabase):
+        def query_collection(self, *, collection_name, **kwargs):
+            if collection_name == "broken":
+                raise RuntimeError("collection unavailable")
+            if collection_name == "first":
+                assert last_started.wait(timeout=5)
+            else:
+                last_started.set()
+            return [
+                VectorQueryResult(vector_id=collection_name, metadata={}, distance=0.1)
+            ]
+
+    service = build_search_service(
+        None, MixedVectorDB(), RecordingFTS([]), FakeRerankProvider()
+    )
+    results = await service._vector_search_sources(
+        sources=[
+            SearchSourceRef(id=i, uid=name, collection_name=name, source_item_ids=[i])
+            for i, name in enumerate(["first", "broken", "last"], 1)
+        ],
+        query_embedding=service.embedding.embed_query("deployment"),
+        top_k=1,
+        concurrency=2,
+    )
+    assert [result.vector_id for result in results] == ["first", "last"]
 
 
 def test_rrf_merge_honors_weights_ignores_invalid_chunks_and_limits() -> None:

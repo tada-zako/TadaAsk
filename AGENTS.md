@@ -17,6 +17,22 @@ Run commands from the directory indicated below.
 - Use `pnpm typecheck` for frontend type checks. `pnpm build` includes type checking and builds both the console and widget.
 - When the API contract changes, run `pnpm update-api` in `frontend/` against the updated local API on port 8000.
 
+## Rules for preventing regressions
+
+Record verified constraints here when the same mistake could recur across project phases. Examples include version-specific library behavior, transaction boundaries, and concurrency rules. State what to avoid and what to use instead. Keep investigation details in `PLAN.md` or `PROGRESS.md`.
+
+### Async sessions in SQLAlchemy 2.0.49
+
+- Never open a write session with `async with session_factory.begin() as session:`, even when the factory is aliased.
+- Open the session first and nest the transaction inside it using `async with self.session_factory() as session, session.begin():`.
+- For read-only access, use `async with self.session_factory() as session:`. Leave borrowed sessions and transactions under the caller's control.
+- Keep worker waits, parsing, embedding, and external storage I/O outside transactions.
+
+### Cancellation of threaded storage operations
+
+- Cancelling an await on `asyncio.to_thread` does not stop a running worker. Use `wait_for_storage` for vector operations that must finish before cleanup or shutdown.
+- For parallel queries, cancel queued tasks and wait for all active operations before propagating cancellation or a sibling failure. Preserve source order when collecting results.
+
 ## Safety and Git
 
 - Live tests (`uv run pytest --run-live -m live`), real provider calls and paid services require explicit opt-in.
