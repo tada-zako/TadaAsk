@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -249,57 +250,66 @@ class TadaAskRuntime:
         documents: Sequence[BenchmarkDocument],
     ) -> dict[str, Any]:
         """Create Source/SourceItems through App services and index the corpus."""
-        from fastapi import UploadFile
-
         from app.core.constants import RAGSyncEventType, SourceType
         from app.crud import SourceCRUD
-        from app.db.schemas import SourceBase
-        from app.services.sources import SourceItemUploadService, SourceService
+        from app.db.schemas import SourceInternal
+        from app.services.source_file import store_source_file
+        from app.utils.async_tasks import wait_for_storage
 
+        source_data = SourceInternal(
+            source_name="TadaAsk RAG benchmark", source_type=SourceType.LOCAL_FILE
+        )
+        if len({doc.id for doc in documents}) != len(documents):
+            raise ValueError("Duplicate benchmark document id")
+        incomplete = "Incomplete benchmark index. Rebuild the workspace before retrying"
         async with self._session_factory() as session:
-            async with session.begin():
-                source_crud = SourceCRUD(session)
-                source = await SourceService(
-                    source_crud=source_crud,
-                    vector_db=self._vector_db,
-                    file_storage=self._file_storage,
-                ).create_source(
-                    SourceBase(
-                        source_name="TadaAsk RAG benchmark",
-                        source_type=SourceType.LOCAL_FILE,
-                    )
-                )
-                upload_service = SourceItemUploadService(
-                    source_crud=source_crud,
-                    file_storage=self._file_storage,
-                )
+            if await SourceCRUD(session).get_source_by_name(source_data.source_name):
+                raise RuntimeError(incomplete)
 
-                item_by_document: dict[str, dict[str, int | str]] = {}
-                for document in documents:
-                    document_path = bundle_dir / document.relative_path
-                    filename = f"{document.id}{document_path.suffix.lower()}"
-                    with document_path.open("rb") as handle:
-                        uploaded = await upload_service.upload_file(
-                            validated_files=[UploadFile(handle, filename=filename)],
-                            source=source,
-                        )
-                    source_item = await source_crud.get_source_item_by_uid(
-                        uploaded[0].uid
-                    )
-                    if source_item is None:
-                        raise RuntimeError(
-                            f"uploaded source item is missing: {document.id}"
-                        )
-                    item_by_document[document.id] = {
-                        "id": source_item.id,
-                        "uid": source_item.uid,
-                    }
+        # 旧版可能在提交前失败，只留下原件
+        storage_dir = self._workspace_dir / "storage"
+        if storage_dir.is_dir() and any(storage_dir.iterdir()):
+            raise RuntimeError(incomplete)
 
-                source_ref = {
-                    "id": source.id,
-                    "uid": source.uid,
-                    "collection_name": source.collection_name,
-                }
+        # 独占创建临时清单，失败时保留标记，阻止在残缺工作区继续建库
+        pending = self._workspace_dir / "index.json.tmp"
+        try:
+            pending.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise RuntimeError(incomplete) from exc
+
+        await wait_for_storage(
+            asyncio.to_thread(
+                self._vector_db.create_collection,
+                collection_name=source_data.collection_name,
+            )
+        )
+        items = []
+        for doc in documents:
+            path = bundle_dir / doc.relative_path
+            content = await asyncio.to_thread(path.read_bytes)
+            item = await wait_for_storage(
+                store_source_file(
+                    file_storage=self._file_storage,
+                    filename=f"{doc.id}{path.suffix.lower()}",
+                    content=content,
+                )
+            )
+            items.append(item)
+
+        async with self._session_factory() as session, session.begin():
+            crud = SourceCRUD(session)
+            source = await crud.create_source(source_data=source_data)
+            rows = await crud.add_source_items(source=source, items_data=items)
+            source_ref = {
+                "id": source.id,
+                "uid": source.uid,
+                "collection_name": source.collection_name,
+            }
+            item_by_document = {
+                doc.id: {"id": row.id, "uid": row.uid}
+                for doc, row in zip(documents, rows, strict=True)
+            }
 
         final_counters = None
         async for event in self._indexing_service.ingest_source_items(
@@ -323,10 +333,11 @@ class TadaAskRuntime:
             )
 
         index = {"source": source_ref, "documents": item_by_document}
-        (self._workspace_dir / "index.json").write_text(
+        pending.write_text(
             json.dumps(index, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        pending.replace(self._workspace_dir / "index.json")
         return index
 
     async def retrieve(

@@ -243,5 +243,6 @@ async def test_benchmark_index_failure(tmp_path: Path) -> None:
             assert (await session.scalars(select(DocumentChunk))).all() == []
         assert list(workspace.vectors.collections.values()) == [{}]
         assert not (tmp_path / "workspace" / "index.json").exists()
+        assert (tmp_path / "workspace" / "index.json.tmp").is_file()
         with pytest.raises(RuntimeError, match="has not been prepared"):
             await runtime.retrieve(case_id="failed", query="orbitguide")
