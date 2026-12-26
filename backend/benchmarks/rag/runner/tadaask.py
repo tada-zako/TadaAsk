@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
+from typing import TYPE_CHECKING, Sequence, TypeVar, cast
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 
 from ..models import BenchmarkDocument
 from .control import ModelCallController, ModelCallLimitReached
@@ -23,8 +24,7 @@ from .schemas import (
 )
 
 if TYPE_CHECKING:
-    from app.core.config import Settings
-    from app.resources import AppResources
+    from app.rag.runtime import RAGRuntime
     from app.providers.base import Message, ModelSettings
     from app.providers.factory import FullCompleter
     from app.rag import VectorDatabase
@@ -36,6 +36,34 @@ if TYPE_CHECKING:
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
 DATA_ROOT = BACKEND_ROOT / "data" / "benchmarks" / "rag"
 ResultModel = TypeVar("ResultModel", bound=BaseModel)
+
+
+class _IndexItem(BaseModel):
+    id: int = Field(gt=0)
+    uid: str = Field(min_length=1)
+
+
+class _IndexSource(_IndexItem):
+    collection_name: str = Field(min_length=1)
+
+
+class _IndexManifest(BaseModel):
+    source: _IndexSource
+    documents: dict[str, _IndexItem]
+    fingerprint: str = Field(min_length=1)
+
+
+def _invalid_index(reason: str) -> ValueError:
+    return ValueError(
+        f"{reason}. Use a new workspace or confirm rebuild_workspace=true"
+    )
+
+
+def _read_document(bundle_dir: Path, document: BenchmarkDocument) -> bytes:
+    try:
+        return (bundle_dir / document.relative_path).read_bytes()
+    except OSError as exc:
+        raise OSError(f"Cannot read benchmark document {document.id}: {exc}") from exc
 
 
 class RetrievalLimitReached(RuntimeError):
@@ -94,6 +122,7 @@ class TadaAskRuntime:
         self,
         *,
         workspace_dir: Path,
+        index_options: dict[str, str | int],
         mode: BenchmarkSearchMode,
         search: SearchConfig,
         session_factory: async_sessionmaker[AsyncSession],
@@ -105,6 +134,7 @@ class TadaAskRuntime:
         model_calls: ModelCallController | None,
     ) -> None:
         self._workspace_dir = workspace_dir
+        self._index_options = index_options
         self._mode = mode
         self._search = search
         self._session_factory = session_factory
@@ -121,8 +151,18 @@ class TadaAskRuntime:
     @asynccontextmanager
     async def open(cls, config: RecallRunConfig) -> AsyncIterator["TadaAskRuntime"]:
         from app.core.config import Settings
-        from app.resources import open_resources
+        from app.rag.runtime import RAGRuntime
 
+        checkpoints = config.run_dir / "recall.jsonl"
+        if (
+            config.rebuild_workspace
+            and config.resume
+            and checkpoints.is_file()
+            and checkpoints.stat().st_size
+        ):
+            raise ValueError(
+                "Cannot rebuild and resume existing checkpoints. Use a new run_dir or resume=false"
+            )
         if config.rebuild_workspace and config.workspace_dir.exists():
             config.workspace_dir.relative_to(DATA_ROOT)
             if config.workspace_dir == DATA_ROOT:
@@ -135,84 +175,44 @@ class TadaAskRuntime:
             chromadb_path=str(config.workspace_dir / "vector"),
             **config.app.model_dump(),
         )
+        # 仅记录影响建库的有效配置，解析、分块或存储规则不兼容时递增版本
+        index_options: dict[str, str | int] = {
+            "version": 1,
+            "embedding_backend": settings.embedding_backend,
+            "embedding_model_name": settings.embedding_model_name,
+            "chunk_size_tokens": settings.chunk_size_tokens,
+            "chunk_overlap_tokens": settings.chunk_overlap_tokens,
+            "chunk_window_tokens": settings.chunk_window_tokens,
+            "splitter_strategy": "ast",
+        }
         config.run_dir.mkdir(parents=True, exist_ok=True)
-        async with open_resources(
-            settings.database_config(), settings.storage_config(), migrate=True
-        ) as resources:
-            yield cls._build(config, settings, resources)
+        async with RAGRuntime.open(settings=settings, migrate=True) as rag:
+            yield cls._build(config, rag, index_options)
 
     @classmethod
     def _build(
-        cls, config: RecallRunConfig, settings: Settings, resources: AppResources
+        cls,
+        config: RecallRunConfig,
+        rag: RAGRuntime,
+        index_options: dict[str, str | int],
     ) -> "TadaAskRuntime":
         from app.ingestion.parser import create_default_file_parser_factory
-        from app.rag import (
-            QueryExpander,
-            SQLiteFTSProvider,
-            TokenAwareTextSplitter,
-            embedding_provider_factory,
-            rerank_provider_factory,
-        )
-        from app.utils import embedding_tokenizer_factory
-        from app.rag.utils.fts_tokenizer import JiebaFTSTokenizer
         from app.services.indexing import (
             DocumentContentService,
             SourceItemLifecycle,
             SourceItemIndexingService,
         )
-        from app.rag.indexing import DocumentIndexer
-        from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
-        from app.rag.search import HybridSearch
 
-        async_session = resources.database.session_factory
-        vector_db = resources.vector_db
-        file_storage = resources.file_storage
-        embedding_tokenizer = embedding_tokenizer_factory(
-            embedding_mode=settings.embedding_backend,
-            model_name=settings.embedding_model_name,
-            cache_dir=settings.hf_hub_cache_dir,
-        )
-        text_splitter = TokenAwareTextSplitter(
-            tokenizer=embedding_tokenizer,
-            chunk_tokens=settings.chunk_size_tokens,
-            overlap_tokens=settings.chunk_overlap_tokens,
-            window_tokens=settings.chunk_window_tokens,
-            splitter_strategy="ast",
-        )
-        fts_provider = SQLiteFTSProvider(
-            tokenizer=JiebaFTSTokenizer(
-                cut_all=False,
-                use_hmm=True,
-                stop_words_file=None,
-                jieba_stop_words_path=None,
-                jieba_idf_path=None,
-            )
-        )
-        embedding = embedding_provider_factory(settings)
-        rerank = rerank_provider_factory(settings)
+        resources = rag.resources
+        sessions = resources.database.session_factory
         indexing_service = SourceItemIndexingService(
-            lifecycle=SourceItemLifecycle(session_factory=async_session),
+            lifecycle=SourceItemLifecycle(session_factory=sessions),
             contents=DocumentContentService(
-                session_factory=async_session,
-                file_storage=file_storage,
+                session_factory=sessions,
+                file_storage=resources.file_storage,
                 file_parser_factory=create_default_file_parser_factory(),
             ),
-            indexer=DocumentIndexer(
-                store=SQLiteIndexStore(session_factory=async_session),
-                vector_db=vector_db,
-                text_splitter=text_splitter,
-                embedding=embedding,
-                tokenize_for_index=fts_provider.tokenize_for_index,
-            ),
-        )
-        search_service = HybridSearch(
-            reader=SQLiteSearchReader(
-                session_factory=async_session, fts_provider=fts_provider
-            ),
-            vector_db=vector_db,
-            query_expander=QueryExpander(),
-            embedding=embedding,
-            rerank_provider=rerank,
+            indexer=rag.indexer,
         )
         if config.mode == BenchmarkSearchMode.FAST:
             model_calls = None
@@ -230,20 +230,21 @@ class TadaAskRuntime:
             )
         return cls(
             workspace_dir=config.workspace_dir,
+            index_options=index_options,
             mode=config.mode,
             search=config.search,
-            session_factory=async_session,
-            vector_db=vector_db,
-            file_storage=file_storage,
+            session_factory=sessions,
+            vector_db=resources.vector_db,
+            file_storage=resources.file_storage,
             indexing_service=indexing_service,
-            search_service=search_service,
+            search_service=rag.searcher,
             completer=completer,
             model_calls=model_calls,
         )
 
     @property
     def model_call_attempts(self) -> int:
-        """Return persisted model attempts for the current run directory."""
+        """返回当前控制器实例已尝试的模型调用次数"""
         return self._model_calls.total_attempts if self._model_calls is not None else 0
 
     @staticmethod
@@ -269,98 +270,175 @@ class TadaAskRuntime:
         )
         return completer_factory(provider_with_model)
 
-    async def prepare_corpus(
-        self,
-        *,
-        bundle_dir: Path,
-        documents: Sequence[BenchmarkDocument],
-    ) -> None:
-        """Reuse a prepared App index or materialize the controlled corpus."""
+    @property
+    def index_uid(self) -> str:
+        if self._source_ref is None:
+            raise RuntimeError("benchmark corpus has not been prepared")
+        return self._source_ref.uid
+
+    def _fingerprint(
+        self, documents: Sequence[BenchmarkDocument], hashes: list[str]
+    ) -> str:
+        from app.utils.cache_keys import stable_hash
+
+        return stable_hash(
+            {
+                "options": self._index_options,
+                "documents": [
+                    [doc.id, Path(doc.relative_path).suffix.lower(), digest]
+                    for doc, digest in zip(documents, hashes, strict=True)
+                ],
+            }
+        )
+
+    def _clear_corpus(self) -> None:
+        self._source_ref = None
+        self._document_id_by_source_item_uid.clear()
+
+    def _bind_corpus(self, index: _IndexManifest) -> None:
         from app.rag.search import SearchSourceRef
 
-        index_path = self._workspace_dir / "index.json"
-        if index_path.is_file():
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-        else:
-            index = await self._materialize_index(
-                bundle_dir=bundle_dir,
-                documents=documents,
-            )
-
         self._document_id_by_source_item_uid = {
-            str(item["uid"]): document_id
-            for document_id, item in index["documents"].items()
+            item.uid: doc_id for doc_id, item in index.documents.items()
         }
         self._source_ref = SearchSourceRef(
-            id=index["source"]["id"],
-            uid=index["source"]["uid"],
-            collection_name=index["source"]["collection_name"],
-            source_item_ids=[item["id"] for item in index["documents"].values()],
+            id=index.source.id,
+            uid=index.source.uid,
+            collection_name=index.source.collection_name,
+            source_item_ids=[item.id for item in index.documents.values()],
         )
+
+    async def prepare_corpus(
+        self, *, bundle_dir: Path, documents: Sequence[BenchmarkDocument]
+    ) -> None:
+        if (self._workspace_dir / "index.json").exists():
+            await self.reuse_corpus(bundle_dir=bundle_dir, documents=documents)
+            return
+        self._clear_corpus()
+        index = await self._materialize_index(
+            bundle_dir=bundle_dir, documents=documents
+        )
+        self._bind_corpus(index)
+
+    async def reuse_corpus(
+        self, *, bundle_dir: Path, documents: Sequence[BenchmarkDocument]
+    ) -> None:
+        """续跑只校验已有索引，缺失时不得新建"""
+        from app.crud import SourceCRUD
+        from app.utils import calculate_file_hash
+
+        self._clear_corpus()
+        path = self._workspace_dir / "index.json"
+        try:
+            index = _IndexManifest.model_validate_json(path.read_bytes(), strict=True)
+        except FileNotFoundError as exc:
+            raise _invalid_index("Missing benchmark index.json") from exc
+        except OSError as exc:
+            raise _invalid_index(f"Cannot read benchmark index.json: {exc}") from exc
+        except ValidationError as exc:
+            if any(error["loc"] == ("fingerprint",) for error in exc.errors()):
+                raise _invalid_index(
+                    "Missing or invalid benchmark index fingerprint"
+                ) from exc
+            raise _invalid_index("Invalid benchmark index.json") from exc
+
+        if len(documents) != len(index.documents) or set(index.documents) != {
+            doc.id for doc in documents
+        }:
+            raise _invalid_index("Benchmark document IDs changed")
+        items = index.documents.values()
+        if len({item.uid for item in items}) != len(items) or len(
+            {item.id for item in items}
+        ) != len(items):
+            raise _invalid_index("Duplicate benchmark item mapping")
+
+        def digest(doc: BenchmarkDocument) -> str:
+            return calculate_file_hash(_read_document(bundle_dir, doc))
+
+        hashes = [await asyncio.to_thread(digest, doc) for doc in documents]
+        if self._fingerprint(documents, hashes) != index.fingerprint:
+            raise _invalid_index("Benchmark index fingerprint mismatch")
+
+        async with self._session_factory() as session:
+            source = await SourceCRUD(session).get_source_by_uid(index.source.uid)
+            if (
+                source is None
+                or source.id != index.source.id
+                or source.collection_name != index.source.collection_name
+            ):
+                raise _invalid_index("Benchmark index source missing or mismatched")
+        self._bind_corpus(index)
 
     async def _materialize_index(
         self,
         *,
         bundle_dir: Path,
         documents: Sequence[BenchmarkDocument],
-    ) -> dict[str, Any]:
+    ) -> _IndexManifest:
         """Create Source/SourceItems through App services and index the corpus."""
-        from fastapi import UploadFile
-
         from app.core.constants import RAGSyncEventType, SourceType
         from app.crud import SourceCRUD
-        from app.db.schemas import SourceBase
-        from app.services.sources import SourceItemUploadService, SourceService
+        from app.db.schemas import SourceInternal
+        from app.services.source_file import store_source_file
+        from app.utils.async_tasks import wait_for_storage
 
+        source_data = SourceInternal(
+            source_name="TadaAsk RAG benchmark", source_type=SourceType.LOCAL_FILE
+        )
+        if len({doc.id for doc in documents}) != len(documents):
+            raise ValueError("Duplicate benchmark document id")
+        incomplete = "Incomplete benchmark index. Rebuild the workspace before retrying"
         async with self._session_factory() as session:
-            async with session.begin():
-                source_crud = SourceCRUD(session)
-                source = await SourceService(
-                    source_crud=source_crud,
-                    vector_db=self._vector_db,
-                    file_storage=self._file_storage,
-                ).create_source(
-                    SourceBase(
-                        source_name="TadaAsk RAG benchmark",
-                        source_type=SourceType.LOCAL_FILE,
-                    )
-                )
-                upload_service = SourceItemUploadService(
-                    source_crud=source_crud,
-                    file_storage=self._file_storage,
-                )
+            if await SourceCRUD(session).get_source_by_name(source_data.source_name):
+                raise RuntimeError(incomplete)
 
-                item_by_document: dict[str, dict[str, int | str]] = {}
-                for document in documents:
-                    document_path = bundle_dir / document.relative_path
-                    filename = f"{document.id}{document_path.suffix.lower()}"
-                    with document_path.open("rb") as handle:
-                        uploaded = await upload_service.upload_file(
-                            validated_files=[UploadFile(handle, filename=filename)],
-                            source=source,
-                        )
-                    source_item = await source_crud.get_source_item_by_uid(
-                        uploaded[0].uid
-                    )
-                    if source_item is None:
-                        raise RuntimeError(
-                            f"uploaded source item is missing: {document.id}"
-                        )
-                    item_by_document[document.id] = {
-                        "id": source_item.id,
-                        "uid": source_item.uid,
-                    }
+        # 旧版可能在提交前失败，只留下原件
+        storage_dir = self._workspace_dir / "storage"
+        if storage_dir.is_dir() and any(storage_dir.iterdir()):
+            raise RuntimeError(incomplete)
 
-                source_ref = {
-                    "id": source.id,
-                    "uid": source.uid,
-                    "collection_name": source.collection_name,
-                }
+        # 独占创建临时清单，失败时保留标记，阻止在残缺工作区继续建库
+        pending = self._workspace_dir / "index.json.tmp"
+        try:
+            pending.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise RuntimeError(incomplete) from exc
+
+        await wait_for_storage(
+            asyncio.to_thread(
+                self._vector_db.create_collection,
+                collection_name=source_data.collection_name,
+            )
+        )
+        items = []
+        for doc in documents:
+            path = bundle_dir / doc.relative_path
+            content = await asyncio.to_thread(_read_document, bundle_dir, doc)
+            item = await wait_for_storage(
+                store_source_file(
+                    file_storage=self._file_storage,
+                    filename=f"{doc.id}{path.suffix.lower()}",
+                    content=content,
+                )
+            )
+            items.append(item)
+
+        async with self._session_factory() as session, session.begin():
+            crud = SourceCRUD(session)
+            source = await crud.create_source(source_data=source_data)
+            rows = await crud.add_source_items(source=source, items_data=items)
+            source_ref = _IndexSource(
+                id=source.id, uid=source.uid, collection_name=source.collection_name
+            )
+            item_by_document = {
+                doc.id: _IndexItem(id=row.id, uid=row.uid)
+                for doc, row in zip(documents, rows, strict=True)
+            }
 
         final_counters = None
         async for event in self._indexing_service.ingest_source_items(
-            source_uid=str(source_ref["uid"]),
-            source_item_uids=[str(item["uid"]) for item in item_by_document.values()],
+            source_uid=source_ref.uid,
+            source_item_uids=[item.uid for item in item_by_document.values()],
         ):
             if event.event == RAGSyncEventType.SYNC_COMPLETE:
                 final_counters = event.counters
@@ -378,11 +456,19 @@ class TadaAskRuntime:
                 f"counters={final_counters}. Rebuild the workspace before retrying"
             )
 
-        index = {"source": source_ref, "documents": item_by_document}
-        (self._workspace_dir / "index.json").write_text(
-            json.dumps(index, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
+        index = _IndexManifest(
+            source=source_ref,
+            documents=item_by_document,
+            fingerprint=self._fingerprint(
+                documents, [item.item_hash for item in items]
+            ),
+        )
+        pending.write_text(
+            json.dumps(index.model_dump(), ensure_ascii=True, indent=2, sort_keys=True)
+            + "\n",
             encoding="utf-8",
         )
+        pending.replace(self._workspace_dir / "index.json")
         return index
 
     async def retrieve(

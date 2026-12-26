@@ -55,7 +55,18 @@ class RecallRunner:
             case for key, case in target_cases.items() if key not in completed
         ]
         stopped_by_limit = False
-        if pending_cases:
+        if completed:
+            await self.runtime.reuse_corpus(
+                bundle_dir=self.config.bundle_dir, documents=self.documents
+            )
+            if any(
+                record.index_uid != self.runtime.index_uid
+                for record in completed.values()
+            ):
+                raise ValueError(
+                    "Checkpoints belong to another index. Use a new run_dir or resume=false"
+                )
+        elif pending_cases:
             await self.runtime.prepare_corpus(
                 bundle_dir=self.config.bundle_dir,
                 documents=self.documents,
@@ -76,6 +87,7 @@ class RecallRunner:
                 chunks=outcome.chunks,
             )
             record = RetrievalRecord(
+                index_uid=self.runtime.index_uid,
                 case_id=case.id,
                 dataset=case.dataset,
                 question_type=case.question_type,

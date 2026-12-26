@@ -25,18 +25,26 @@ from benchmarks.rag.runner.tadaask import RetrievalLimitReached
 
 
 class FakeRuntime:
+    index_uid = "test-index"
     model_call_attempts = 0
 
     def __init__(self, limit: int | None = None) -> None:
         self.limit = limit
         self.case_ids: list[str] = []
         self.prepared = False
+        self.reused = False
 
     async def prepare_corpus(
         self, *, bundle_dir: Path, documents: list[BenchmarkDocument]
     ) -> None:
         assert [document.id for document in documents] == ["doc-1"]
         self.prepared = True
+
+    async def reuse_corpus(
+        self, *, bundle_dir: Path, documents: list[BenchmarkDocument]
+    ) -> None:
+        assert [document.id for document in documents] == ["doc-1"]
+        self.reused = True
 
     async def retrieve(
         self,
@@ -132,6 +140,7 @@ async def test_recall_runner_resumes_and_scores_only_selected_cases(
     second = await run(resumed, config)
     assert second["status"] == "completed"
     assert second["completed_case_count"] == 2
+    assert resumed.reused and not resumed.prepared
     assert resumed.case_ids == ["case-1"]
     assert second["modes"]["fast"]["evidence_recall"]["@5"] == 0.5
 
@@ -149,6 +158,7 @@ async def test_recall_runner_resumes_and_scores_only_selected_cases(
     assert await run(cached, config) == second
     assert cached.case_ids == []
     assert not cached.prepared
+    assert cached.reused
 
     config.case_ids = ["missing"]
     with pytest.raises(ValueError, match="unknown benchmark case ids"):

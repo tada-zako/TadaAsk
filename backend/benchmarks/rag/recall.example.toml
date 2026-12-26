@@ -5,13 +5,14 @@ workspace_dir = "data/benchmarks/rag/workspaces/baseline-v1"
 run_dir = "data/benchmarks/rag/runs/baseline-v1-fast"
 # 可选 fast、adaptive 或 full。
 mode = "fast"
-# 是否删除并重建 workspace_dir；修改 [app] 后需要启用。
+# 旧清单或建库输入变化时优先换工作区，确认可删除原目录后才启用重建
 rebuild_workspace = false
-# 是否复用 recall.jsonl 中已完成的 case。
+# 旧检查点或重建后请换新 run_dir，重建与续跑非空检查点不能同时启用
+# false 会清除该目录的检查点、模型调用日志和汇总
 resume = true
 # Adaptive/Full 的每分钟模型请求上限。
 requests_per_minute = 20
-# 当前执行进程允许的模型调用总次数，达到上限后停止继续处理 case。
+# 每个控制器实例的模型尝试次数上限，续跑时从零计数并追加日志
 max_model_calls_total = 100
 # 单次模型调用的最大尝试次数。
 max_attempts = 3
@@ -19,9 +20,10 @@ retry_base_seconds = 2.0
 # 空列表执行全部可回答 case；填写 ID 后只执行指定 case。
 case_ids = []
 
-# app 字段修改后需要设置 rebuild_workspace=true，否则已有索引不会变化。
+# 实际切分参数参与索引指纹校验
 [app]
 chunk_size_tokens = 1000
+# 省略时为 150，显式填 0 时按块长的 15% 向下取整
 chunk_overlap_tokens = 150
 chunk_window_tokens = 200
 

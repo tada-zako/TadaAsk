@@ -1,17 +1,15 @@
 # TadaAsk 后端架构升级计划
 
-**下一步由执行会话实施 [P4 建立 RAGRuntime](#p4-与-p5)。** P1 至 P3.6 已合入 `main`，规划基线为 `f8ddaf83`（PR #23）。P4 的职责边界和新增少量离线测试已确认，代码尚未实施。P5 单独规划。
+**下一执行会话按 [P5 迁移边界](#p5-迁移边界)接入 Web 与评测。** P1 至 P4 及查询取消修复已合入 `main@56f488b2`。P5 方案和三项新增离线测试已确认，代码尚未迁移。先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [PROGRESS.md 的交接](PROGRESS.md#下一会话从这里开始)。
 
-新会话先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [PROGRESS.md 的交接](PROGRESS.md#下一会话从这里开始)。阅读下方关键决策和会话规范，按 [P4 实施与验收](#p4-实施与验收)执行。P3.6 最终行为和合并前的验证记录见 [PROGRESS.md](PROGRESS.md#p36-最终复审)。
-
-| 阶段          | 当前源码证据                                                                                                                                                                                                                                                                                                                                                                                                                 | 交付边界                                                              |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| P1 配置与资源 | [open_resources](../../backend/app/resources.py) 用 `AsyncExitStack` 管理数据库与向量库，Web 和评测分别传入配置                                                                                                                                                                                                                                                                                                              | 已合入 `2e1f5dff`                                                     |
-| P2 混合检索   | [HybridSearch.search](../../backend/app/rag/search/hybrid.py) 已由 [Chat 检索服务](../../backend/app/services/search/retrieval.py) 和评测调用                                                                                                                                                                                                                                                                                | 已合入 `d28beb24`                                                     |
-| P3 索引构建   | [DocumentIndexer.index](../../backend/app/rag/indexing/indexer.py) 接收解析文档和目标，输出阶段与批次进度                                                                                                                                                                                                                                                                                                                    | 已合入 `ff08291c`                                                     |
-| P3.5 业务事务 | [正文准备](../../backend/app/services/indexing/content.py)、[领取与状态转换](../../backend/app/services/indexing/lifecycle.py)、[索引编排](../../backend/app/services/indexing/source_item_indexing.py) 已分离。本地文件与网页共用[正文编解码](../../backend/app/services/document_codec.py)。[API](../../backend/app/api/deps.py) 和 [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 已分开管理会话和事务 | 已合入 `ff08291c`，含 `6865b142`、`7295c2c2`                          |
-| P3.6 缺陷修复 | [任务管理器](../../backend/app/services/jobs/rag_job_manager.py)按条目分配任务，独立关闭慢订阅。[删除服务](../../backend/app/services/sources/deletion.py)由手动和网页清理共用                                                                                                                                                                                                                                               | A、B 已合入 `d960de72`（PR #22），C 及收尾已合入 `f8ddaf83`（PR #23） |
-| P4、P5        | [Web 初始化](../../backend/app/main.py) 和 [TadaAskRuntime._build](../../backend/benchmarks/rag/runner/tadaask.py) 仍各自创建 `HybridSearch` 与 `DocumentIndexer`                                                                                                                                                                                                                                                            | P4 新增统一装配并独立验收，P5 再迁移两个调用方                        |
+| 阶段 | 已交付的能力 | 合并记录 |
+| --- | --- | --- |
+| P1 配置与资源 | [open_resources](../../backend/app/resources.py) 统一管理数据库、文件和向量存储 | `2e1f5dff` |
+| P2 混合检索 | [HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测共用 | `d28beb24` |
+| P3 索引构建 | [DocumentIndexer](../../backend/app/rag/indexing/indexer.py) 接收解析文档和目标，输出阶段与批次进度 | `ff08291c` |
+| P3.5 业务事务 | [正文准备](../../backend/app/services/indexing/content.py)、[领取与状态转换](../../backend/app/services/indexing/lifecycle.py)、[索引编排](../../backend/app/services/indexing/source_item_indexing.py) 分离 | `ff08291c` |
+| P3.6 缺陷修复 | [任务管理器](../../backend/app/services/jobs/rag_job_manager.py)按条目分配任务，独立关闭慢订阅。手动删除与网页清理共用[删除服务](../../backend/app/services/sources/deletion.py) | `d960de72`、`f8ddaf83` |
+| P4 与查询取消修复 | [RAGRuntime](../../backend/app/rag/runtime.py) 已通过独立读写和资源归属验收。[混合检索](../../backend/app/rag/search/hybrid.py)在取消或全文召回失败时等待在途向量查询退出 | `56f488b2`（PR #24） |
 
 ## 关键决策及理由
 
@@ -22,7 +20,7 @@
 - **资源归入口管理。** 每个工作区显式传入配置和依赖。借用方不关闭外部资源。Web 停止时先等待后台 Job 退出，再关闭向量库和数据库。
 - **RAG 负责索引与检索。** [检索模型](../../backend/app/rag/search/models.py)区分授权范围、执行参数与结果。上层[筛选来源](../../backend/app/crud/rag_search.py)，保留管理员与访客的权限差异。空范围短路，[SQLiteSearchReader](../../backend/app/rag/storage/sqlite_search.py) 按范围映射候选，回读详情时复核 `COMPLETED`。保留 RRF 排名、权重、实际执行模式与按次隔离的调试信息。
 - **业务层控制发布。** 本地上传仅存原件，首次索引按需解析，网页抓取直接保存正文。缺失和空正文含义不同。重建时先按旧映射清向量再清片段，空文档也清旧。写入先提交 SQL 映射再写向量，失败可按映射清理。恢复复用正文并重建索引。业务层负责暂停检查点、进度、终态提交与 SSE，Chat 负责会话改写和引用快照。
-- **评测按文档验收。** `TadaAskRuntime._materialize_index` 仍经上传和索引 Service 建库。`SYNC_COMPLETE` 仅表示流程结束，完成数须等于预期且失败、暂停、跳过都为零才写 `index.json`。保留清单复用、文档映射、模型预算、断点续跑和计分口径。
+- **评测按文档验收。** 评测负责准备语料与清单，业务索引服务负责解析和发布。`SYNC_COMPLETE` 仅表示流程结束，完成数须等于预期且失败、暂停、跳过都为零才写 `index.json`。保留清单复用、文档映射、模型预算、断点续跑和计分口径。
 
 ## 异步会话与事务规范
 
@@ -37,254 +35,335 @@ async with self.session_factory() as session, session.begin():
 - 只读用 `async with factory() as session`。借用调用方的会话时保留原事务归属。已有 `session.begin()` 和 `engine.begin()` 不在禁用范围内。等待 worker、解析、嵌入和外部存储操作均放在业务事务外。
 - 后端交付前在仓库根目录运行 `rg -n '\.begin\(\) as session\b' backend/app backend/benchmarks backend/tests`，逐项检查是否为会话工厂。改动会话边界时，用隔离数据库验证正常、事务体出错和提交失败三条路径，检查会话退出、连接归还、异常传播与下一阶段副作用。P3.5 的历史验证见[评审收尾结果](PROGRESS.md#p35-评审收尾结果)。
 
-## P4 与 P5
+## 已交付的 Runtime 契约
 
-**P4 交付一个可以独立使用的装配入口。** 指定工作区后，调用方能取得配套的索引器和检索器，写入已解析文档，再在给定范围内检索。自行打开的工作区随上下文退出，借来的资源仍由原调用方管理。P4 只新增 `backend/app/rag/runtime.py` 和 `backend/tests/integration/test_rag_runtime.py`，完成后更新进度。以下路径相对 `backend/`。
+从 `app.rag.runtime` 导入 [RAGRuntime](../../backend/app/rag/runtime.py)。保留子模块入口，避免 `app.resources` 与 `app.rag` 包初始化时循环导入。P4 基线的公开字段为 `resources`、`indexer`、`searcher`。启动时同步加载模型和分词器，读写共享同一工作区、嵌入实例和全文分词配置。
 
-### P4 职责与现状
+- `async with RAGRuntime.open(settings=..., migrate=...) as runtime` 自行打开可写工作区。迁移开关只控制 Alembic，两种取值都会初始化 FTS。正常退出或装配失败时由 [open_resources](../../backend/app/resources.py) 先关闭向量库，再关闭数据库。
+- `RAGRuntime.from_resources(settings=..., resources=...)` 同步借用已初始化的资源，外层负责关闭。Runtime 不接管调用方创建的任务。
+- 首次建源时由调用方创建集合，后续使用原集合。索引目标须已提交、由调用方独占且暂不可检索。条目和集合来自同一工作区的同一来源。正常消费完索引进度后才可按身份、版本和状态发布。提前退出应关闭异步生成器，取消或异常时不发布。
+- 取消检索后仍须等待任务退出再释放资源。并行查询取消排队任务，用 [wait_for_storage](../../backend/app/utils/async_tasks.py) 等待已启动的向量操作，按来源顺序收集结果。等待耗时取决于底层存储。
 
-| 当前实现                                                                                                                                                                                                                                                          | P4 如何处理                                                                                                                    |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| [open_resources](../../backend/app/resources.py) 根据 [Settings](../../backend/app/core/config.py) 派生的数据库和存储配置打开工作区。[Database](../../backend/app/db/config.py) 管理迁移、FTS 和会话工厂                                                          | Runtime 可以借用已就绪的 `AppResources`，也可以通过 `open_resources` 自行打开工作区                                            |
-| [Web](../../backend/app/main.py) 和 [评测](../../backend/benchmarks/rag/runner/tadaask.py) 各自构建切分器、全文分词、嵌入、重排、查询扩展和两条读写链路                                                                                                           | 在新模块写一份可独立运行的装配。两个旧入口暂时保留，P5 对照迁移后再清除重复。Web 的 TokenCounter 还需要同一个嵌入分词器        |
-| [DocumentIndexer](../../backend/app/rag/indexing/indexer.py) 接受已提交的目标和 [ParsedDocument](../../backend/app/ingestion/models.py)，异步迭代时才执行写入。[业务服务](../../backend/app/services/indexing/source_item_indexing.py) 控制领取、暂停、发布和事件 | 直接提供索引器。调用方独占目标，保证写入期间不可检索。索引器只处理片段与向量。来源创建、原件与正文保存、业务状态转换均留在上层 |
-| [HybridSearch](../../backend/app/rag/search/hybrid.py) 接受[授权范围和单次参数](../../backend/app/rag/search/models.py)。[读取器](../../backend/app/rag/storage/sqlite_search.py) 在回读详情时限定条目并复核 `COMPLETED`                                          | 直接提供检索器。权限筛选、多轮改写、引用、模型调用预算都留在原调用方。查询扩展用的 `completer` 仍按次传入                      |
+[独立验收](PROGRESS.md#p4-独立运行与验收)和[查询取消修复](PROGRESS.md#查询取消的独立修复)已有交付记录。原实施步骤可用 `git show 56f488b2:docs/development/PLAN.md` 查阅。
 
-**调用方在写入前准备目标，在写入后决定能否发布。** 把以下约定写入 Runtime 的使用说明。
+## P5 迁移边界
 
-- 入口供可信的进程内调用方使用。新工作区只有表和存储，尚无来源、条目或向量集合。[Chroma](../../backend/app/rag/chromadb.py) 写入时只打开已有集合。首次建源时由调用方创建集合，同一来源后续索引复用它。已有工作区使用该来源原来的集合名，不能因缺失而静默新建空集合。
-- [IndexTarget](../../backend/app/rag/indexing/models.py) 的条目 ID、集合名必须来自同一工作区中相互关联的条目和来源。调用方独占已提交、不可检索的条目。索引器按条目 ID 清旧映射，按集合名写向量，无法据此校验权限或判断当前执行者是否仍有发布权。
-- [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 先提交片段映射，再由索引器写向量。看到最后一批进度也要等迭代正常结束。异常、提前关闭或取消时不发布。独立演练只操作自己新建的临时条目，完成时使用已有条件更新。Web 和评测仍走[业务索引服务](../../backend/app/services/indexing/source_item_indexing.py)及[生命周期服务](../../backend/app/services/indexing/lifecycle.py)，保留领取、暂停、删除和失败处理。
+**目标是让 Web 和 Benchmark 共用 P4 的装配入口。** 两端仍分别管理配置和工作区。保留业务索引服务，它已经负责原件解析、正文复用、条目领取、条件发布和逐篇完成计数。让评测直接消费底层索引进度会把这些判断再实现一遍，尤其容易把末批写入当作发布成功。
 
-### P4 最小接口与资源归属
+按下表顺序实施。路径相对 `backend/`。先保留旧入口的离线对照结果，再分步修改和验证。用户已授权新增[三项离线集成测试](#三项离线集成测试)，其余专项检查用临时演练。无需为每步另开分支或提交。
 
-统一使用 `from app.rag.runtime import RAGRuntime`。[app.resources](../../backend/app/resources.py) 已经从 [app.rag](../../backend/app/rag/__init__.py) 导入向量库工厂。在包初始化时反向导入 Runtime 会使其中一种导入顺序遇到尚未初始化的模块。保留子模块入口，避免改动现有包导出。
+| 顺序 | 修改范围 | 本步完成条件 |
+| --- | --- | --- |
+| [准备基线](#准备基线) | 只读核对，临时目录留证 | 旧 Web 的 OpenAPI、旧评测的新建索引和检索结果可供比较 |
+| [P5.1 Web](#p51-web) | Runtime 借用入口、Web 初始化、依赖注入及测试 | 一套分词器与读写组件，原权限、业务服务和退出顺序不变 |
+| [P5.2 评测](#p52-评测) | 评测适配器的工作区及组件装配、测试 | 用原建库流程隔离验证新装配，检索结果与基线一致 |
+| [P5.3 评测建库](#p53-评测建库) | 评测建库、Web 与评测共享的原件保存函数 | 外部存储操作移出评测写事务，失败后阻止继续在残缺工作区建库 |
+| [P5.4 复用校验](#p54-复用校验) | 评测清单、检查点、运行器和使用说明 | 校验建库输入，拒绝旧清单和跨索引续跑，保持计分方式不变 |
 
-| 调用方式                                                                      | 工作区从哪里来                                                                                         | 资源由谁关闭                                                                                                                             |
-| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `async with RAGRuntime.open(settings=settings, migrate=True) as runtime`      | 显式传入配置和必填的迁移开关。新库用 `True`，结构兼容的现有库可用 `False`                           | 在 `open_resources` 内完成装配并交给调用方。正常退出、装配失败或使用方抛错时，沿用已登记的清理动作，先关闭向量库再关闭数据库 |
-| `runtime = RAGRuntime.from_resources(settings=settings, resources=resources)` | 调用方已经打开并初始化资源。直接使用传入实例的会话工厂和向量库。配置只决定模型、缓存和切分参数         | 同步组装组件，不另开工作区、不迁移或初始化 FTS。无论装配成功还是失败，都由外层所有者关闭                                                 |
+不改表、迁移、向量格式、分块策略、检索算法与阈值、模型选择、HTTP/SSE、前端、评测配置与评分。保留 [P4 独立用法](#已交付的-runtime-契约)和查询取消修复。无需新增生产依赖、通用容器、第二套关闭逻辑或跨存储恢复机制。
 
-公开字段只保留 `resources`、`indexer`、`searcher`。自行打开时，独立调用方通过 `resources` 准备目标和提交发布。两条路径共用 `from_resources` 组装读写组件，不保存完整 Settings，不长期持有会话，不引入所有权标志、第二套退出栈或 Runtime 的 `close()`。
+### 准备基线
 
-- **工作区须可写。** `migrate` 只决定是否调用 [Alembic upgrade head](../../backend/app/db/config.py)。两种取值都会设置 SQLite 连接参数、执行 [FTS 建表和触发器 DDL](../../backend/app/db/fts.py)，也可能创建存储目录。`False` 不提供只读或旧结构兼容保证。初始化失败时传播错误，不自动换模式重试。释放资源不会回滚已经提交的变更。
-- **迁移复核。** 在 `f8ddaf83` 的空内存库直接初始化 FTS，触发器因缺少 `document_chunks` 报错。另一内存库迁移到 `9c334119d1f9` 并初始化 FTS 后，重复执行这两步，Alembic 版本和 SQLite 的 `schema_version` 均未变化。该结果只覆盖当前版本的这条路径。
-- **在启动阶段构建一次。** 两个入口都会同步加载[分词器](../../backend/app/utils/tokenizer.py)、[嵌入](../../backend/app/rag/embedding.py)和[重排](../../backend/app/rag/rerank.py)，冷启动可能下载文件并阻塞当前事件循环。异步上下文负责资源生命周期。P4 面向独立脚本和启动期装配，避免逐请求初始化。当前适配器没有显式关闭接口，按实例复用，退出后调用方释放引用，不承诺立即回收模型内存。
-- **先结束使用再释放资源。** Runtime 不接管调用方另起的任务。退出前应等待任务收尾，提前停止索引时关闭异步生成器。索引中的向量增删已用 [wait_for_storage](../../backend/app/utils/async_tasks.py) 等待在途操作后传播取消。现有向量查询没有同等保证，见[查询取消的独立修复](#查询取消的独立修复)。
-
-下面的伪代码固定公开字段、参数和依赖关系。实现时沿用项目类型标注和中文注释。
-
-```python
-@dataclass(frozen=True, kw_only=True)
-class RAGRuntime:
-    resources: AppResources
-    indexer: DocumentIndexer
-    searcher: HybridSearch
-
-    @classmethod
-    @asynccontextmanager
-    async def open(
-        cls, *, settings: Settings, migrate: bool
-    ) -> AsyncIterator[Self]:
-        async with open_resources(
-            settings.database_config(), settings.storage_config(), migrate=migrate
-        ) as resources:
-            yield cls.from_resources(settings=settings, resources=resources)
-
-    @classmethod
-    def from_resources(cls, *, settings: Settings, resources: AppResources) -> Self:
-        sessions = resources.database.session_factory
-        tokenizer = embedding_tokenizer_factory(
-            embedding_mode=settings.embedding_backend,
-            model_name=settings.embedding_model_name,
-            cache_dir=settings.hf_hub_cache_dir,
-        )
-        splitter = TokenAwareTextSplitter(
-            tokenizer=tokenizer,
-            chunk_tokens=settings.chunk_size_tokens,
-            overlap_tokens=settings.chunk_overlap_tokens,
-            window_tokens=settings.chunk_window_tokens,
-            splitter_strategy="ast",
-        )
-        fts = SQLiteFTSProvider(tokenizer=JiebaFTSTokenizer())
-        embedding = embedding_provider_factory(settings)
-        rerank = rerank_provider_factory(settings)
-        return cls(
-            resources=resources,
-            indexer=DocumentIndexer(
-                store=SQLiteIndexStore(session_factory=sessions),
-                vector_db=resources.vector_db,
-                text_splitter=splitter,
-                embedding=embedding,
-                tokenize_for_index=fts.tokenize_for_index,
-            ),
-            searcher=HybridSearch(
-                reader=SQLiteSearchReader(session_factory=sessions, fts_provider=fts),
-                vector_db=resources.vector_db,
-                query_expander=QueryExpander(),
-                embedding=embedding,
-                rerank_provider=rerank,
-            ),
-        )
-```
-
-**与现有入口对照。** 已核对 `f8ddaf83` 的 [Web](../../backend/app/main.py) 和 [Benchmark](../../backend/benchmarks/rag/runner/tadaask.py)。以下是装配规则，具体数值取调用方已解析的配置。
-
-- 两端都使用 `ast` 和同样的三个切分参数。Web 读取 [Settings](../../backend/app/core/config.py)，评测把 [AppConfig](../../backend/benchmarks/rag/runner/schemas.py) 的参数显式传给 Settings。默认情况下 Web 把重叠量 0 换算成块长的 15%，评测默认显式给 150。默认块长 1000 时二者一致，换块长或覆盖配置时允许不同。
-- [嵌入分词器工厂](../../backend/app/utils/__init__.py) 使用 Hugging Face 缓存路径，嵌入和重排使用[现有工厂](../../backend/app/rag/__init__.py)读取 FastEmbed 缓存路径。读写共享嵌入实例和全文分词配置。分词器只作为切分器的输入，P4 不公开这个字段，也不预设 Chat 所需的计数接口。
-- [JiebaFTSTokenizer](../../backend/app/rag/utils/fts_tokenizer.py) 的默认值与两端的显式参数一致。[QueryExpander](../../backend/app/rag/query_expand.py) 的默认值与 Web 显式传入的 `prompt_v1`、启用缓存、512 条、3600 秒一致，评测直接用默认值。每个 Runtime 单独创建扩展缓存。
-- 复用现有 `indexer.index(...)` 和 `searcher.search(...)`。保留索引检查点、进度、异常、检索选项、实际执行模式及调试结果，不追加同名转发方法。Runtime 不实例化 `Settings()`，不修改进程环境，不导入 Web、业务服务或评测，不新增配置模型或通用依赖容器。
-
-### P4 实施与验收
-
-1. **核对基线。** 在仓库根目录执行 `git status -sb --untracked-files=all` 和 `git log -8 --oneline --decorate`。保留工作区已有的约定、文档和其他改动。核对上表两个入口、`open_resources` 和读写构造参数。若已有部分实施，先按下面的验收条件找缺口。
-2. **实现统一入口。** 新建 `app/rag/runtime.py`，按上节实现两种构造方式。在类和入口的说明中写清资源有效期、已提交目标和发布责任。只需组装现有组件，不改 P1 的资源工厂、P2/P3 核心、Service、API、数据库、Web、评测或前端。
-3. **补三项离线测试。** 用户已授权执行会话在 `tests/integration/test_rag_runtime.py` 新增下表范围的用例。按 [pytest 配置](../../backend/pyproject.toml)标记 integration。复用第一项的读写流程做独立进程演练，避免维护另一份示例或修改 [runtime_overrides](../../backend/tests/conftest.py)。
-4. **执行定向验证并交接。** 记录实际结果、未覆盖项和差异。P4 交付到此为止，不提前迁移调用方。未经明确授权不提交、不推送、不运行 Live 或真实模型。
-
-#### 离线组件与用例
-
-使用临时目录下的 SQLite 文件、上传目录和向量目录。显式传 `Settings(_env_file=None, ...)`，把 `sqlite_database_path`、`upload_folder_path`、`chromadb_path` 指向临时目录下的绝对路径。固定 `file_storage_backend="local"`、`vector_store_perf="chromadb"`、两个模型后端为 `fastembed`，使用非默认的切分参数，如 64、8、16。使用真实迁移、FTS5 触发器、Jieba、切分器、SQLite 读写和混合检索。
-
-**保留四个真实工厂，替换它们在函数内导入的构造器。** 这样能核对配置传递，且不依赖 Runtime 如何导入工厂。先核对 [app.utils](../../backend/app/utils/__init__.py) 和 [app.rag](../../backend/app/rag/__init__.py) 仍在工厂内部执行这些导入。用 `unittest.mock.patch` 的默认 `create=False`，在打开任何工作区之前建立全部替换。若导入位置已变，先调整替换点，禁止回退到真实模型。复用 [tests.helpers](../../backend/tests/helpers.py)，每个工作区使用自己的模拟对象。
-
-| 替换目标 | 返回对象 |
-| --- | --- |
-| `app.utils.tokenizer.HuggingFaceTokenizer` | 测试内以字符码实现可逆的 `tokenize` 和 `detokenize` |
-| `app.rag.embedding.FastEmbeddingAdapter` | `FakeEmbeddingProvider` |
-| `app.rag.rerank.FastRerankAdapter` | `FakeRerankProvider`，装配失败用例改为抛出指定异常 |
-| `app.rag.chromadb.ChromaDB` | `FakeVectorDatabase` |
-
-不替换 `open_resources`、索引器或检索器。给 Hugging Face 和 FastEmbed 指定临时目录下两个不同的缓存路径，避免传错时两边都为 `None`。首项用例核对四个构造器各调用一次，模型名、缓存目录、向量目录及实际切分参数与传入配置一致。
-
-| 用例               | 操作与通过条件                                                                                                                                                                                                                                                            |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 自行打开、独立读写 | 用 `open(..., migrate=True)` 跑通下方流程。检查读写使用同一个向量库和嵌入实例。退出后向量库、数据库依次各关闭一次                                                                                                                                                         |
-| 借用已打开的资源   | 外层用 `open_resources` 打开临时工作区并创建一个向量集合，内层调用 `from_resources`，确认 `runtime.resources is resources`。借用期间不重复创建、迁移、初始化 FTS 或关闭。再让一次借用装配抛错并在外层作用域内捕获，原向量集合仍在，仍能用新会话查询。外层退出才各关闭一次 |
-| 自行打开后装配失败 | 资源已创建后让重排构造器抛出指定异常。确认未进入使用方代码、原异常传播、向量库先关闭、数据库后关闭且各一次。不在 Runtime 另写补偿清理                                                                                                                                       |
-
-观察关闭时，在打开前给 `Database.close` 和模拟向量库的 `close` 加记录，仍调用原实现。仅凭能再开 SQL 会话不能证明资源没被关闭，数据库引擎释放连接池后仍可能重新连接。
-
-#### 独立读写流程
-
-将第一项测试的主体放在同一测试文件的 `async def run_round_trip(root: Path)` 中，由测试传入 `tmp_path`。该函数自行准备配置和模拟组件，不依赖 pytest 夹具。独立脚本也调用它。只使用临时数据，无需创建管理员、聊天会话、上传文件或启动 Job。
-
-1. 通过 `runtime.resources` 取得会话工厂和向量库。在事务外显式创建向量集合。模拟库的写入方法会隐式建集合，因此在索引前检查目标集合已经存在，在索引后检查向量只写到该集合。
-2. 用短写事务创建 [Source 和 SourceItem](../../backend/app/db/models.py)。来源填名称、上一步的集合名和本地文件类型，条目填来源 ID、唯一键、标题、文件名、固定测试版本值 `item_hash` 和 `PROCESSING`。仅在独占的新建临时条目上直接设置初始状态。flush 后保存原条目 UID 和版本值，提交后再开始索引。用该条目 ID、集合名和文件名构造 `IndexTarget`，用来源 ID、UID、集合名和仅含该条目的 ID 列表构造 `SearchSourceRef`。无需写 `DocumentContent`。
-3. 传入一篇可切成单片的短文，例如正文 `orbitguide deployment`，带章节或页码。完整消费索引进度。用新会话核对 SQL 片段与模拟向量库中的 ID 一致。用相同范围、相同查询做两次 Fast 检索，第一次保持处理中，第二次在调用方提交完成状态后进行。
-
-```python
-# 仅在演练脚本中使用 CRUD，Runtime 不依赖上层的状态转换逻辑
-from app.core.constants import SourceItemProcessStatus as Status
-from app.crud import SourceCRUD
-
-assert target.collection_name in fake_vectors.collections
-progress = [p async for p in runtime.indexer.index(target=target, document=document)]
-assert [p.stage for p in progress] == [
-    IndexStage.SPLITTING, IndexStage.PREPARING, IndexStage.BATCH_WRITTEN
-]
-options = HybridSearchOptions(mode=SearchMode.FAST, top_k=1)
-
-async def search():
-    return await runtime.searcher.search(
-        query="orbitguide", sources=[scope], options=options, enable_debug=True
-    )
-
-assert (await search()).hits == []
-# 用同一条条件更新确认条目身份、内容版本和当前状态
-async with sessions() as session, session.begin():
-    published = await SourceCRUD(session).try_transition_item(
-        source_item_id=target.source_item_id,
-        source_item_uid=item_uid,
-        item_hash=item_hash,
-        allowed=(Status.PROCESSING,),
-        status=Status.COMPLETED,
-    )
-    if not published:
-        raise RuntimeError("Index target changed before publication")
-
-result = await search()
-assert result.execution_mode == SearchMode.FAST
-assert [hit.source_item_id for hit in result.hits] == [target.source_item_id]
-assert result.debug is not None
-assert result.debug.candidate_counts["raw_fts"] == 1
-assert result.debug.candidate_counts["raw_vector"] == 1
-```
-
-[条件更新](../../backend/app/crud/source.py)未命中时停止，不能强制覆盖当前状态。该演练不处理多执行者竞争，也不替代 Web 的暂停检查点。核对命中正文、章节或页码。只看最终命中会漏掉向量接错的情况，[混合检索](../../backend/app/rag/search/hybrid.py)在向量查询失败时仍可能通过全文命中。另以空范围调用，确认无命中、执行模式为空且无新增查询嵌入。选择 Fast 是为了固定路径，全程无需结构化生成模型。
-
-#### 验证命令与交接
-
-以下命令在 `backend/` 执行。仅格式化本次新增的两个 Python 文件。现有测试分别覆盖索引替换与暂停、检索与引用、数据库迁移、原服务链路。它们手工组装组件，不能替代新入口的检查。
+1. 根目录运行 `git status -sb --untracked-files=all`、`git log -8 --oneline --decorate`。本计划核对的是 `56f488b2`。若 HEAD 已变化，先核对两个入口及相关工作区差异，保留已有改动。已有部分迁移时按完成条件补缺，不能把已迁移的输出当成旧版证据。
+2. 改代码前，在 `backend/` 用独立进程导出排序后的 OpenAPI。下方目录仅作示例，使用本次新建的隔离目录，记录位置，不覆盖已有结果。P5.1 后及最终复核时在新进程比较。导入应用不进入 lifespan。
+3. 在旧版按[离线对照](#离线对照)实际运行评测，保留临时脚本、参数、新建索引的逻辑内容和逐题结果。另存一份旧版清单与检查点，用于 P5.4 验证拒绝旧格式。各版独立建库，不跨版本搬运模拟向量。
 
 ```powershell
-uv run --no-sync ruff format app/rag/runtime.py tests/integration/test_rag_runtime.py
-uv run --no-sync ruff check app tests
-uv run --no-sync pytest -q -m "not live" tests/integration/test_rag_runtime.py
-uv run --no-sync pytest -q -m "not live" tests/unit/test_indexing.py tests/unit/test_search.py tests/integration/test_database.py tests/integration/test_source_pipeline.py
+$evidence = Join-Path ([System.IO.Path]::GetTempPath()) ("tadaask-p5-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $evidence
+uv run --no-sync python -c "import json,sys,pathlib; from app.main import app; pathlib.Path(sys.argv[1]).write_text(json.dumps(app.openapi(),sort_keys=True),encoding='utf-8')" "$evidence/openapi.json"
+# 迁移后执行
+uv run --no-sync python -c "import json,sys,pathlib; from app.main import app; assert json.dumps(app.openapi(),sort_keys=True)==pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')" "$evidence/openapi.json"
 ```
 
-[conftest.py](../../backend/tests/conftest.py) 导入 `app.main` 时会创建 FastAPI 应用对象。因此再从两个全新进程验证两种导入顺序，第二个进程实际执行读写。命令从 `backend/` 运行，已核对本地 Python 3.13 可解析 `tests.integration` 下的模块，无需增加 `__init__.py` 或导入 conftest。只检查项目模块的依赖方向。
+### P5.1 Web
+
+[Web 生命周期](../../backend/app/main.py) 已用 `AsyncExitStack` 管理日志和 `open_resources`，继续传入 `database_auto_migrate`。保留管理员同步、模型目录同步、限流、解析器、爬虫、密钥和 Chat 初始化顺序。在 `_initialize_services` 原有 RAG 初始化位置借用工作区，每次应用启动只组装一次。
+
+**分词器由 Runtime 创建并共享。** [RAGRuntime.from_resources](../../backend/app/rag/runtime.py) 已按同一个 Settings 创建嵌入分词器和嵌入模型。[EmbeddingTokenizer](../../backend/app/utils/tokenizer.py) 协议只有分词、还原两个方法，无法可靠核验外部传入的分词器是否与模型匹配。保留现有工厂调用，在冻结的 Runtime 上增加 `embedding_tokenizer: EmbeddingTokenizer` 字段，类型从 `app.utils` 导入，`return cls(..., embedding_tokenizer=tokenizer)`。切分器仍用这个实例。两个工厂入口签名不变，仓库内没有直接调用数据类构造器的地方。Web 移除分词器工厂导入和调用，只负责构造 [TokenCounter](../../backend/app/utils/token_counter.py)。无需从切分器反查或给 Runtime 增加 Chat 依赖。
+
+```python
+# app/main.py，省略与本次迁移无关的挂载
+rag = RAGRuntime.from_resources(settings=app_settings, resources=resources)
+token_counter = TokenCounter(tokenizer=rag.embedding_tokenizer)
+app.state.token_counter = token_counter
+app.state.hybrid_search_service = rag.searcher
+app.state.rag_retrieval_service = RAGRetrievalService(
+    hybrid_search_service=rag.searcher, token_counter=token_counter
+)
+indexing_service = SourceItemIndexingService(
+    lifecycle=SourceItemLifecycle(session_factory=session_factory),
+    contents=DocumentContentService(
+        session_factory=session_factory, file_storage=file_storage,
+        file_parser_factory=file_parser_factory,
+    ),
+    indexer=rag.indexer,
+)
+app.state.source_item_indexing_service = indexing_service
+```
+
+- 保留 `resources`、`session_factory`、`vector_db`、`file_storage` 等已有业务挂载。ContextBuilder、CompactionService 和检索服务继续用同一个计数器。保留 `hybrid_search_service` 及其原依赖接口，直接引用 `rag.searcher`。无需加 `app.state.rag_runtime` 或逐请求构造 Runtime。
+- [删除服务](../../backend/app/services/sources/deletion.py)继续绑定上面同一个 `indexing_service.wait_for_item`，手动删除和 [Web 抓取](../../backend/app/services/sources/web_crawl.py)共用该删除实例。否则删除可能等不到真正写入的 worker。同一应用各 Job 共享原有 5 个索引名额。正常停机由 [Job 管理器](../../backend/app/services/jobs/rag_job_manager.py)先取消并等待后台任务，随后关闭向量库、数据库，最后完成日志。装配失败沿用外层清理。
+- **只清理五组无消费者的内部依赖。** 先全仓复查下表的 getter、别名及状态键。基线的业务路由只经上层服务使用这些组件。删除 `main.py` 中五个挂载、[deps.py](../../backend/app/api/deps.py) 中对应定义和多余导入，移除 [runtime_overrides](../../backend/tests/conftest.py) 中对应五个返回键。保留夹具手动组装、Fake 切分与计数、禁用扩展缓存及 [来源流水线](../../backend/tests/integration/test_source_pipeline.py)读取的 `hybrid_search_service`。删除前后全仓搜索表中名称、`runtime_overrides` 的下标与 `.get()`、`app.state` 属性和字符串访问。若出现消费者，优先改用已注入的上层服务。确需兼容时仅保留该组，引用同一 Runtime 或夹具中已有的实例，绝不重新构造组件。保留测试断言，记录未清理项及原因。
+
+| 状态键 | getter | 依赖别名 |
+| --- | --- | --- |
+| `text_splitter` | `get_text_splitter` | `TextSplitterDeps` |
+| `fts_search_provider` | `get_fts_provider` | `FTSProviderDeps` |
+| `embedding` | `get_embedding_provider` | `EmbeddingProviderDeps` |
+| `query_expander` | `get_query_expander` | `QueryExpanderDeps` |
+| `rerank` | `get_rerank_provider` | `RerankProviderDeps` |
+
+**Web 验收分工。** 持久测试只新增[第一项正式启动与退出](#三项离线集成测试)，覆盖共享实例和关闭顺序。暂停恢复由现有单测覆盖。下列权限、引用和删除等待只用临时 SQLite 与模拟组件演练。现有 [Chat 集成测试](../../backend/tests/integration/test_chat_pipeline.py) 的管理员请求未指定来源，访客用例覆盖了 RAG 依赖，不能单独证明权限和引用正确。
+
+- 在同一项目准备公开、私有来源和未完成条目，另建一个项目外来源。分别通过[管理员](../../backend/app/api/admin/endpoints/chat_stream.py)与[访客](../../backend/app/api/visitor/endpoints/chat.py)的真实范围解析及注入的检索服务做 Fast 检索。项目管理员可见项目内公私来源及显式追加的有效来源，按来源去重。全局管理员只用显式来源。访客只见项目内公开来源。均只取已完成条目。保留管理员无来源时普通聊天、无效显式 UID 返回 400、访客启用 RAG 却无可用来源时返回 400 的区别。
+- 用可命中的文本，核对[引用快照](../../backend/app/services/search/retrieval.py)的顺序、条目、片段、摘录与上下文标号一致。多轮改写和模型能力降级仍在上层。暂停恢复跑已有单测，删除等待用同一应用的模拟向量写入阻塞一条索引，确认提交 DELETING 后删除等待，放行后才清理且条目不重新发布。用事件同步，退出前放行并等待任务。
+
+### P5.2 评测
+
+修改 [TadaAskRuntime](../../backend/benchmarks/rag/runner/tadaask.py)。它继续作为 [RecallRunner](../../backend/benchmarks/rag/runner/recall.py) 的适配器。保留现有 `open(config)`、`prepare_corpus`、`retrieve` 和 `model_call_attempts` 的外部契约。P5.4 再为适配器内部构造补充指纹所需的有效参数。延续方法内导入与 `TYPE_CHECKING`，使数据包校验无需提前装配应用。
+
+```python
+# TadaAskRuntime.open 内保留工作区重建限制、Settings 构造和 run_dir 创建
+from app.rag.runtime import RAGRuntime
+
+async with RAGRuntime.open(settings=settings, migrate=True) as rag:
+    yield cls._build(config, rag)
+
+# _build(cls, config, rag) 内
+resources = rag.resources
+sessions = resources.database.session_factory
+indexing_service = SourceItemIndexingService(
+    lifecycle=SourceItemLifecycle(session_factory=sessions),
+    contents=DocumentContentService(
+        session_factory=sessions, file_storage=resources.file_storage,
+        file_parser_factory=create_default_file_parser_factory(),
+    ),
+    indexer=rag.indexer,
+)
+# 保留原模型预算和 completer 分支
+return cls(
+    workspace_dir=config.workspace_dir, mode=config.mode, search=config.search,
+    session_factory=sessions, vector_db=resources.vector_db,
+    file_storage=resources.file_storage, indexing_service=indexing_service,
+    search_service=rag.searcher, completer=completer, model_calls=model_calls,
+)
+```
+
+- 删除本地重复的分词、切分、FTS、嵌入、重排、查询扩展和读写装配。不要再嵌套 `open_resources`。装配失败和使用结束均由 Runtime 的上下文释放资源。工作区路径仍为 `database/sqlite.db`、`storage`、`vector`，按原 [AppConfig](../../backend/benchmarks/rag/runner/schemas.py) 传切分参数。评测省略重叠量时 AppConfig 默认 150。Web 和评测显式传 `0` 都会经 [Settings.compute_chunk_defaults](../../backend/app/core/config.py) 换算为 `int(chunk_size_tokens * 0.15)`。例如块长 128 时得到 19。装配和指纹都用换算后的值。
+- Fast 仍不创建生成模型与预算控制器。Adaptive、Full 仍按次传入 `_ControlledCompleter`，保留缓存命中不计次、预算耗尽的异常转换以及按请求模式计分。每个 Runtime 独享查询扩展缓存。保留 `retrieve` 的六个检索参数及按条目 UID 转换文档 ID 的逻辑。
+- 本步不改 `_materialize_index` 及清单格式。先跑新测试第二、三项和离线对照，验证新建、同版复用和评分，再进入 P5.3。P5.4 会有意收紧旧数据复用条件。
+
+### P5.3 评测建库
+
+基线的 `_materialize_index` 在写事务中调用 [SourceService.create_source](../../backend/app/services/sources/source.py) 和 [SourceItemUploadService.upload_file](../../backend/app/services/sources/file_upload.py)，创建集合、读文件、保存全部原件时占用业务会话。只把循环拆成逐篇事务仍会把外部 I/O 留在事务内。本步把工作区准备和数据库写入分开，保留原有的一次性来源与条目提交。
+
+**共享单个原件的保存逻辑。** 新建 `app/services/source_file.py`，与 [document_codec.py](../../backend/app/services/document_codec.py) 同层。只提供 `async def store_source_file(*, file_storage: FileStorage, filename: str, content: bytes) -> SourceItemInternal`。两个调用方直接导入它。[sources 包初始化](../../backend/app/services/sources/__init__.py) 会加载 Web 上传模块，把函数放在该包下面仍会引入上传依赖。这个函数组装业务条目，放在业务层即可，不改存储协议。
+
+| 调用位置 | 职责 |
+| --- | --- |
+| [Web 上传](../../backend/app/services/sources/file_upload.py) | 读取 `UploadFile`，用 `file.filename or "uploaded_file"` 处理缺名，保留字节统计、批量写库、响应及原有取消与会话归属 |
+| 评测 | 按数据包相对路径读取，文件名沿用文档 ID 加原路径的小写后缀，保留解析器选择。由评测调用方用 `wait_for_storage` 等待建集合及保存操作退出后传播取消 |
+| 共享函数 | 只接收确定的文件名和字节。用 `calculate_file_hash` 计算一次内容版本，按 `Path(filename).suffix.lower()` 生成 `{hash[:2]}/{hash}_{uuid4.hex}{ext}`，保存成功后返回 PENDING 条目。标题与文件名相同，`item_key == storage_key`，`item_hash` 复用该内容版本。同名同内容仍独立存储 |
+
+共享函数不导入 FastAPI、不碰会话、不吞异常、不自行删除文件。评测继续消费业务索引服务的同步事件。本次只调整评测事务，Web 的上传、建源与整源删除事务另行评估。
+
+**无正式清单时先查是否有未完成的构建。** 评测独占工作区。沿用固定的本地文件来源，用 [SourceInternal](../../backend/app/db/schemas.py) 生成集合名。保留同名源检查，结束只读会话后，在创建向量集合之前独占创建空的 `index.json.tmp`。它既是构建中的标记，也是最终发布使用的临时文件。即使 SQL 还没有写入，下一次也能识别失败残留。
+
+```python
+source_data = SourceInternal(
+    source_name="TadaAsk RAG benchmark", source_type=SourceType.LOCAL_FILE
+)
+if len({doc.id for doc in documents}) != len(documents):
+    raise ValueError("Duplicate benchmark document id")
+async with self._session_factory() as session:
+    if await SourceCRUD(session).get_source_by_name(source_data.source_name):
+        raise RuntimeError("Incomplete benchmark index. Rebuild the workspace before retrying")
+
+# 旧工作区可能只有原件，没有 SQL 行或构建标记
+storage_dir = self._workspace_dir / "storage"
+if storage_dir.is_dir() and any(storage_dir.iterdir()):
+    raise RuntimeError("Unfinished benchmark storage. Rebuild the workspace before retrying")
+
+# 临时文件已存在时提示工作区未完成，绝不覆盖或继续
+pending = self._workspace_dir / "index.json.tmp"
+try:
+    pending.touch(exist_ok=False)
+except FileExistsError as exc:
+    raise RuntimeError("Incomplete benchmark index. Rebuild the workspace before retrying") from exc
+
+# 在业务事务外完成集合创建和原件保存
+await wait_for_storage(asyncio.to_thread(
+    self._vector_db.create_collection, collection_name=source_data.collection_name
+))
+items = []
+for doc in documents:
+    path = bundle_dir / doc.relative_path
+    filename = f"{doc.id}{path.suffix.lower()}"
+    content = await asyncio.to_thread(path.read_bytes)
+    items.append(await wait_for_storage(store_source_file(
+        file_storage=self._file_storage, filename=filename, content=content
+    )))
+
+# 只在这里写入来源和条目，按输入顺序建立映射
+async with self._session_factory() as session, session.begin():
+    crud = SourceCRUD(session)
+    source = await crud.create_source(source_data=source_data)
+    rows = await crud.add_source_items(source=source, items_data=items)
+    source_ref = dict(id=source.id, uid=source.uid, collection_name=source.collection_name)
+    item_by_document = {
+        doc.id: dict(id=row.id, uid=row.uid)
+        for doc, row in zip(documents, rows, strict=True)
+    }
+
+# 提交成功后沿用原 ingest_source_items 迭代、终态计数校验及清单结构
+```
+
+- 保留数据包的文件顺序和合成文件名，逐篇读写，只累积条目元数据。重复文档 ID 会覆盖清单键，在产生外部副作用前拒绝。[add_source_items](../../backend/app/crud/source.py) 当前按输入顺序构造列表并 flush 后原序返回，可直接取 ID、UID，无需逐条回查。`wait_for_storage` 保护已启动的工作区写入，取消时等写入退出再向上传播。
+- **发布条件不变。** 提交后才调用[索引服务](../../backend/app/services/indexing/source_item_indexing.py)，仍由[正文服务](../../backend/app/services/indexing/content.py)读取原件、按后缀解析和保存正文，由[生命周期服务](../../backend/app/services/indexing/lifecycle.py)条件发布。完整消费事件。最终缺 `SYNC_COMPLETE` 或计数、`completed != len(documents)`，或 `failed/paused/skipped` 任一非零，保留原异常与重建提示。不能用片段数、向量数或最后一次进度替代文档完成数。
+- **清单发布。** 通过计数校验后才把完整 JSON 写入先前创建的临时文件，保留序列化选项和换行。关闭文件后用 `pending.replace(index_path)` 在同目录发布 `index.json`。不在 finally 删除标记。P5.3 保留原 `source` 和 `documents` 映射，最终格式及校验见 P5.4。
+- **失败时停止后续阶段。** 原件或集合准备失败不写业务行。事务体或提交失败不启动索引。索引失败、取消或清单写入失败不发布成功清单。保留原错误或取消。外部存储和 SQLite 无联合回滚，可能留下原件、集合或部分已提交结果，尤其提交报错时不能假定写入已回滚。对失败工作区提示换新目录或显式重建，不自动删除资源或补写成功状态。保留现有 `rebuild_workspace` 的路径保护和显式开关。
+
+**事务验收用临时演练。** 在独占的临时 SQLite 通过连接借还记录核对建集合、保存文件时没有借出的业务连接。分别验证正常提交、事务内 flush 后抛错和实际提交失败（可用延迟外键冲突）。检查会话退出、连接归还、新会话可见行、异常传播和索引是否启动。另模拟原件保存失败及阻塞建集合后取消，确认未发布清单，线程退出后才关闭向量库。用同一目录再次尝试，验证只有临时标记、已有原件但无 SQL 行两种情形都停止，集合与原件写入次数不增加。无需为这些演练新增持久测试。
+
+**历史残留。** 该标记覆盖新流程从建集合到发布前的失败。旧流程没有标记，发现无清单但已有同名来源或原件目录内有存储对象时同样停止。旧版仅剩孤立集合时，当前向量接口无法枚举它们，不能用向量目录非空来推断失败，Chroma 初始化本身就会写文件。对这类已知失败的旧目录要求换目录或显式重建，不扩展向量接口做扫描或回收。
+
+### P5.4 复用校验
+
+只处理两个会混入旧数据的问题。其一是同一工作区换了语料或建库配置，其二是同一结果目录的检查点来自另一次建库。基线 [prepare_corpus](../../backend/benchmarks/rag/runner/tadaask.py) 只要找到清单就加载。[RecallRunner.run](../../backend/benchmarks/rag/runner/recall.py) 只按模式和题目 ID 选用检查点，全部命中时会跳过语料准备。只在建库分支校验会漏掉这两条路径。
+
+#### 索引指纹
+
+在评测适配器实现，保持 Runtime 通用。`open` 构造 Settings 后，将下面的有效参数传给 `_build` 和适配器实例，作为内部构造参数。只保留这几个值，无需保存 Settings 或再次读取环境。指纹只在建库或尝试复用时计算一次。
+
+```python
+# 使用与 RAGRuntime.open 相同的已解析 Settings
+index_options = {
+    "version": 1,
+    "embedding_backend": settings.embedding_backend,
+    "embedding_model_name": settings.embedding_model_name,
+    "chunk_size_tokens": settings.chunk_size_tokens,
+    "chunk_overlap_tokens": settings.chunk_overlap_tokens,
+    "chunk_window_tokens": settings.chunk_window_tokens,
+    "splitter_strategy": "ast",
+}
+
+# documents 按输入顺序，hashes 与其一一对应
+fingerprint = stable_hash({
+    "options": index_options,
+    "documents": [
+        [doc.id, Path(doc.relative_path).suffix.lower(), digest]
+        for doc, digest in zip(documents, hashes, strict=True)
+    ],
+})
+```
+
+- 使用已有 [stable_hash](../../backend/app/utils/cache_keys.py)。文档顺序影响条目分配和同分排名，后缀影响解析。仅移动目录且输入顺序、ID、后缀与内容不变时仍可复用。检索模式、召回参数、重排、扩展模型、缓存目录、题目和预算不参与建库。版本号只在影响已有索引兼容性的解析、分块、全文分词或向量规则变化时手动递增，不对代码或模型文件做哈希。
+- **新建**用 P5.3 的 `[item.item_hash for item in items]`，复用已保存字节的哈希，不预扫一遍语料。校验完成计数后，发布清单时在原 `source`、`documents` 旁加顶层字符串 `fingerprint`。条目映射、文件名与计分不变。
+- **复用**从当前数据包按序逐篇读取原始字节，用 [calculate_file_hash](../../backend/app/utils/calcu_file_hash.py) 计算一次每篇摘要，可在线程中逐文件完成读取与计算，不把整个包读入内存。比较同一公式的结果。每次准备或续跑只做一遍，逐题检索不重算。允许多一次顺序读盘来发现同名文件的内容变化，不能只依赖清单文件、时间戳或数据库里的旧哈希。
+- 清单缺指纹、格式损坏、文档 ID 集合与输入不符或指纹不同，停止并明确说明原因，提示换工作区或确认后启用 `rebuild_workspace=true`。读不到输入文件时报出文档 ID 和原错误。不按当前输入给旧索引补签，不隐式重建。复用前以清单中的来源 UID 做一次短会话查询，核对来源存在且数字 ID 和集合名相符，防止只拷贝清单或 SQLite 被重新初始化后返回空结果。校验通过再设置来源范围和文档映射。开始新一次准备前清空上一次的范围和映射，避免调用方捕获异常后还能沿用旧范围。该校验不检查 Chroma 内部完整性或同名远端模型权重变化。
+
+#### 断点续跑
+
+用已有的 `source.uid` 标识一次具体建库。每次新建来源都会获得新的 UID，能区分相同语料重建前后可能变化的片段 ID。无须再对结果目录做一套哈希。
+
+1. 在 [RetrievalRecord](../../backend/benchmarks/rag/runner/schemas.py) 增加 `index_uid: str | None = None`，仅为读取旧 JSONL 允许缺失。新写入的每条记录都从实际准备好的 `SearchSourceRef.uid` 取值，由适配器的只读属性 `index_uid` 提供。保持原检查点加载、追加、筛选和评分。旧记录只有在被选为本次续跑结果时才要求匹配。
+2. 从 `prepare_corpus` 抽出只读的 `reuse_corpus`，负责读取正式清单、验证上述指纹并绑定范围，无清单时明确报错，绝不建库。普通准备发现清单时也走此方法。新建与复用共用映射赋值。对已有记录的续跑只调用一次只读路径，包括全部题目都完成的情况。
+
+```python
+# RecallRunner.run 按原逻辑选完当前模式、当前题目各自的最新记录后
+if completed:
+    await self.runtime.reuse_corpus(bundle_dir=self.config.bundle_dir, documents=self.documents)
+    if any(record.index_uid != self.runtime.index_uid for record in completed.values()):
+        raise ValueError("Checkpoints belong to another index. Use a new run_dir or resume=false")
+elif pending_cases:
+    await self.runtime.prepare_corpus(bundle_dir=self.config.bundle_dir, documents=self.documents)
+# 再执行 pending_cases，写 RetrievalRecord 时带上 index_uid
+```
+
+3. `resume=true` 校验失败时不执行新问题、不追加检查点、不覆盖汇总。若 `rebuild_workspace=true` 且 `resume=true` 并有非空 `recall.jsonl`，在 `TadaAskRuntime.open` 的删除工作区逻辑前拒绝这组冲突选项，提示新结果目录或明确关闭续跑。沿用原有重建目录限制。`resume=false` 的 CLI 仍会清除该结果目录的旧记录与日志，优先建议使用新目录。保持工作区、数据包、结果目录相互独立。
+4. 同步调整[已有运行器测试](../../backend/benchmarks/tests/test_rag_recall_runner.py)的 FakeRuntime，提供固定索引 UID 和只读复用方法。保留已完成时不建库、不查询、缩小再恢复题集仍能复用等原断言。更新 [README](../../backend/benchmarks/rag/README.md) 与 [示例配置](../../backend/benchmarks/rag/recall.example.toml) 注释，交代旧清单需一次重建、旧检查点需新结果目录、两开关区别、显式 0 的换算和预算范围。不要改本地实际配置。
+
+**边界。** 这里绑定的是建库输入与索引身份。更换题目、标准答案、检索参数或查询扩展模型仍按原约定使用新的 `run_dir`，这些变化不会自动使同一索引失效。P5 不做完整实验版本管理。
+
+**临时验收。** 用副本依次更换同名文件内容、文档顺序、切分参数和嵌入模型名，均应拒绝复用。显式 0 与等效重叠值、仅切换检索模式应复用。验证旧清单、清单对应的 SQL 来源缺失、旧检查点、仅部分或全部命中检查点时语料已变、同输入重建后旧 UID、重建与续跑选项冲突。确认没有误删、额外嵌入、检索或旧成绩混入。重复验证成功续跑只处理待答题目。
+
+### 三项离线集成测试
+
+用户已确认以下三项，集中放在 `tests/integration/test_rag_entrypoints.py`，标记 `integration`。将 [P4 测试](../../backend/tests/integration/test_rag_runtime.py)中的 `CharacterTokenizer` 和 `OfflineWorkspace` 移至 [tests/helpers.py](../../backend/tests/helpers.py) 共用，保留 P4 断言和独立进程入口。共享辅助代码不要导入 Web 或评测。`runtime_overrides` 跳过真实启动，评测已有的 `FakeRuntime` 跳过适配器，两者继续用于原测试。
+
+每项使用独立 `tmp_path`。在进入真实生命周期前用 `OfflineWorkspace.offline()` 替换 Hugging Face 分词器、FastEmbed 嵌入与重排、Chroma 构造器，保留工厂、真实 SQLite 迁移、FTS、Jieba、解析器和切分器。构造器替换点若变化先修正，禁止回退到真实下载。保留 Runtime 与业务索引服务的真实返回值。前两项可用 `patch.object(RAGRuntime, "from_resources", wraps=RAGRuntime.from_resources)` 记录调用，确认每个入口只装配一次，避免原先手工装配也通过测试。
+
+1. **Web 正式启动与退出。** 使用 `create_app(app_settings=...)` 和 `async with app.router.lifespan_context(app)`。传入临时路径、`_env_file=None`、迁移开启、临时生成的 Fernet 密钥与 JWT 密钥、空旧密钥配置、关闭文件日志。替换 `app.main.sync_model_catalog` 避免联网，管理员仅用隔离配置。核对四个构造器各一次，分词器与嵌入工厂使用相同模型名并各取正确缓存路径，Runtime、切分器与 TokenCounter 共用同一分词器，读写共用嵌入、向量库和本工作区会话工厂，检索服务引用该检索器。检查删除回调绑定的实例及抓取持有的删除服务。启动一个可控 Job，等其进入等待后退出 lifespan，在 runner 的 finally 记录退出。断言 Job 已退出才依次关闭向量库和数据库，各一次。
+2. **评测建库、检索和复用。** 通过真实 `TadaAskRuntime.open`、`prepare_corpus`、`retrieve` 走 Fast。用两个短 Markdown 文件，其中一个含唯一英文词 `orbitguide`，用该词检索。核对清单两条映射与数据库相符、状态均完成、原件与正文存在、SQL 和实际集合向量 ID 一致，首条命中的文档 ID、正文、名次正确，模型扩展调用为零。P5.4 后核对清单指纹。在同一上下文再准备一次，核对未重复建集合、保存原件、嵌入文档或改写清单，结果相同。另在临时演练验证跨上下文复用。
+3. **评测失败不发布。** 新工作区只用一篇短非空文档，让模拟 `embed_documents` 抛错并断言确实调用。核对 `prepare_corpus` 抛出含重建提示的 RuntimeError。退出前另开会话确认唯一条目为 FAILED，未写入片段与向量，`index.json` 不存在，调用 `retrieve` 仍提示语料未准备。P5.3 后另核对 `index.json.tmp` 保留。退出时按序关闭。
+
+评测测试传 `RecallRunConfig`，`workspace_dir` 和 `run_dir` 使用不同临时子目录，`rebuild_workspace=False`。`open` 内部动态导入 `Settings`，可在测试中预存真实类，替换 `app.core.config.Settings` 为调用真实类的函数，注入 `_env_file=None`、固定后端与模型名、临时缓存目录，保留入口传入的三个工作区路径和切分参数并核对。不要用预先构造的固定 Settings 吞掉待验证的参数。
+
+### 离线对照
+
+**用相同输入和采集方法对照旧版、P5.2、P5.3 与 P5.4。** 脚本只放临时目录，在 `backend/` 用 `Get-Content -Raw -Encoding UTF8 "$evidence/compare.py" | uv run --no-sync python -` 运行，避免仓库导入路径变化。使用下表配置。基线可从 `tests.integration.test_rag_runtime` 导入 `OfflineWorkspace`，移动后让该模块继续从 `tests.helpers` 导入此类。
+
+| 项目 | 固定条件 |
+| --- | --- |
+| 输入 | [内置 Smoke](../../backend/benchmarks/rag/resources/smoke/) 的 `documents.jsonl` 和 `cases.jsonl`，用 `load_jsonl` 读取。索引全部 8 篇含干扰文档，10 题跳过 1 道不可回答题，多轮用既有独立查询 |
+| 装配 | 与三项测试相同的真实 SQLite 与本地文件读写、字符分词器、`FakeEmbeddingProvider`、`FakeRerankProvider`、`FakeVectorDatabase`。切分参数 128、16、32，策略 ast。模型名固定 `test-embedding`、`test-rerank` |
+| 检索 | Fast、Adaptive、Full 各跑 [RecallRunner.run](../../backend/benchmarks/rag/runner/recall.py)。`top_k=8, rerank_enabled=True, fts_k=30, vector_k=20, rerank_k=12`。每版每模式独立结果目录，首次 `resume=False`，不用真实工作区或删除开关 |
+| 扩展 | 仅替换 `TadaAskRuntime._create_completer` 返回固定 [FakeCompleter](../../backend/tests/helpers.py)，保留真实控制器、缓存和扩展逻辑。`structured_result` 为 `{"keywords":["HTTP"],"alternative_queries":["HTTP port"],"hypothetical_document":"HTTP port 7412"}`。用模拟模型名，`requests_per_minute=60000`、`max_attempts=1`、总预算 100 |
+
+**在同进程复用内存向量库。** 每版在一个进程内用新临时工作区。每个模式分别打开适配器，结果目录分开。临时对照脚本可用同一个 `FakeVectorDatabase`，在 `OfflineWorkspace.offline()` 外层临时把该实例的 `close` 替换为空操作，覆盖本轮多个适配器上下文，在 finally 恢复并调用一次真实 `close`。首次由 Fast 建库，其余模式通过同一工作区的正式清单复用，均要有待答题目。核对复用时文档嵌入调用数不增加，固定查询的全文及向量候选都非空。不要修改 Fake 类实现或三项持久测试的关闭行为。这项演练只证明同进程复用，无法证明跨进程向量持久化。
+
+**比较标准**
+
+- 新建库按文档 ID 和 `chunk_index` 比较文件名、状态、正文、切分位置、全文分词结果、页码、章节、元数据以及向量值。每库核对条目 UID 与文档的双向映射、SQL 片段与集合 ID 集合一致。相同条目数字 ID 和片段序号要求向量 ID 一致。不同库的随机 UID、集合名、存储键、时间和自增片段 ID 不作跨库等值条件。
+- 临时包装真实 `HybridSearch.search` 记录 `execution_mode` 与 `enable_debug=True` 的两路候选数，原样返回结果。按题逐项比较实际分支、命中文档与片段顺序、内容、模型尝试次数、[Document/Evidence Recall@1、3、5](../../backend/benchmarks/rag/runner/results.py)，均应一致。RRF 和重排分数仅允许绝对误差 `1e-9`，`None` 必须对应。不同数据库用逻辑片段键，同一索引内重复相同查询还要比较 `chunk_id`。不同库新增的 `index_uid` 按各自来源 UID 核对，不要求跨库相等。不比延迟、日志时间和路径。
+- 并发写入可能改变片段行号，[FTS](../../backend/app/rag/fts.py)只按 BM25 排序。若新建库出现同分顺序差异，保留差异记录，在各自当前索引上重放，必要时从原基线的隔离副本启动旧版，在新旧两端仅用临时脚本将索引服务并发名额固定为 1 复核。不要先排序输出、放宽断言或调整生产排名来获得一致。解释不清的差异保留为未通过。
+- 补看 Adaptive 的两个分支。在同一语料上关闭重排，用 `TadaAsk` 检查原始结果充足时保持 Adaptive，再用无全文交集的生僻词检查转 Full。Fast 不消耗扩展预算。Full 相同查询在同一实例第二次命中缓存不新增调用。另取两个不同问题，将 Full 预算设为 1，首次只完成一题并返回 partial，重开同一结果目录 `resume=True` 只执行待办题。当前 [ModelCallController](../../backend/benchmarks/rag/runner/control.py) 新实例从零计数，日志追加，勿顺带改变跨进程预算语义。P5.4 后全部命中检查点时只做只读复用校验，不建库、不检索。
+
+### P5 验证与交付
+
+在 `backend/` 运行。分步执行对应组，P5.3 修改共享文件保存逻辑后复跑相关 Web 组。按实际改动文件运行 `uv run --no-sync ruff format`，不要格式化整个仓库。首次新增入口测试时只运行已实现的用例。
+
+```powershell
+# P5.1 和最终 Web 回归
+uv run --no-sync pytest -q -m "not live" tests/integration/test_rag_entrypoints.py tests/integration/test_rag_runtime.py tests/integration/test_api.py tests/integration/test_chat_pipeline.py tests/integration/test_source_pipeline.py tests/unit/test_rag_jobs.py tests/unit/test_search.py tests/unit/test_indexing.py
+# P5.2 至 P5.4 评测与存储回归
+uv run --no-sync pytest -q -m "not live" tests/integration/test_rag_entrypoints.py tests/unit/test_ingestion.py tests/unit/test_source_services.py tests/integration/test_database.py benchmarks/tests
+uv run --no-sync python -m benchmarks.rag validate
+uv run --no-sync ruff check app tests
+uv run --no-sync ruff check benchmarks/rag/runner/tadaask.py benchmarks/rag/runner/recall.py benchmarks/rag/runner/schemas.py benchmarks/tests/test_rag_recall_runner.py
+```
+
+`validate` 只校验数据包。移动测试辅助类后，在全新进程复核两种导入顺序和 P4 独立运行，避免 pytest 导入 `app.main` 掩盖反向依赖。
 
 ```powershell
 uv run --no-sync python -c "import app.resources; from app.rag.runtime import RAGRuntime"
 @'
-import asyncio
-import sys
+import asyncio, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
 from app.rag.runtime import RAGRuntime
 from tests.integration.test_rag_runtime import run_round_trip
-
 with TemporaryDirectory() as root:
     asyncio.run(run_round_trip(Path(root)))
 assert not ({"app.main", "app.api", "app.services", "benchmarks.rag"} & sys.modules.keys())
 '@ | uv run --no-sync python -
 ```
 
-在仓库根目录复核 `rg -n '\.begin\(\) as session\b' backend/app backend/benchmarks backend/tests`、`git diff --check HEAD` 和 `git status -sb --untracked-files=all`。扫描预期无匹配，未跟踪的新文件单独检查。在 [PROGRESS.md](PROGRESS.md) 记录基线、实施文件、测试与独立进程结果、发布前后命中、两路候选、资源关闭顺序和仍未验证的项目。P4 无 API 契约变化，无需重新生成前端类型。模拟向量和模型结果不代表持久化 Chroma、模型质量或性能验证。
-
-### 查询取消的独立修复
-
-**建议 P5 迁移前单独修复，P4 执行会话不改检索核心。** 在此之前，P4 的独立读写只验收正常完成的检索，不能据此宣称取消查询后可立即安全关闭工作区。
-
-在 `f8ddaf83` 用现有 [HybridSearch](../../backend/app/rag/search/hybrid.py) 和 [open_resources](../../backend/app/resources.py) 做内存演练，阻塞模拟的 `query_collection` 后取消 Fast 检索。观察到向量库关闭、数据库关闭、调用方收到取消、查询线程最后退出。索引清旧对照中，向量删除线程先退出，调用方才收到取消。此次确认的是先后顺序，未用真实 Chroma 验证后果。
-
-修复点在检索层。每个来源对已提交到线程的向量查询复用 `wait_for_storage`，并确保同组所有已启动的查询都收尾后才向上层传播取消。可以用 `asyncio.TaskGroup` 管理各来源任务，再按原来源顺序取结果。保留信号量、单个集合查询失败时的降级和原始取消语义。这样会延长取消等待时间，应单独验证其对 Web 的影响。不要在 Runtime 中追踪所有线程或关闭进程共享的线程池。
-
-独立修复时用事件阻塞模拟查询，分别核对主动取消和并行全文检索报错，包含多来源及等待并发名额的情况。验证在途查询先退出、资源后关闭，原错误或取消仍传出，正常结果顺序和单集合降级不变。新增专项用例另行确认。
-
-### P5 迁移边界
-
-P4 验收后另行确定迁移步骤、对照语料、模型、参数与容差。保留以下边界供下一次规划。
-
-- Web 可在原 [lifespan](../../backend/app/main.py) 内借用资源。接入时由 Web 创建与嵌入模型匹配的分词器，供 [TokenCounter](../../backend/app/utils/token_counter.py) 和切分器共用。届时给 `from_resources` 增加一个可选的分词器输入，未提供时沿用 P4 工厂。不重复加载，不从索引器内部取值。核对依赖注入、管理员与访客范围、引用、暂停恢复、删除等待和 Job 先于资源退出。一个应用内仍共用同一索引服务及其等待回调。
-- [Benchmark](../../backend/benchmarks/rag/runner/tadaask.py) 仍负责工作区、文档映射、清单、调用预算和计分。迁移前明确如何处理现有上传、解析和发布流程，核对完整计数、断点续跑、候选顺序和评分。工作区与结果目录隔离。目前 `_materialize_index` 在同一数据库事务内调用[来源创建](../../backend/app/services/sources/source.py)和[文件上传](../../backend/app/services/sources/file_upload.py)，期间会创建向量集合并保存文件。P5 需复核这段事务边界，P4 独立读写演练直接在事务外创建集合。
-- 改动核心索引或评测装配时补跑 `uv run --no-sync pytest -q -m "not live" tests/unit/test_ingestion.py benchmarks/tests` 与 `uv run --no-sync python -m benchmarks.rag validate`。Smoke 只检查数据包。
-
-## 验证与交付
-
-**本节保留 P3.6 的历史命令。P4 只执行上方[验证命令与交接](#验证命令与交接)。** P3.6 的完整步骤可在根目录用 `git show f8ddaf83:docs/development/PLAN.md` 查看。
-
-在 `backend/` 使用隔离配置、临时数据和模拟组件。首版 A 用第一、二组，B 用第一组，C 用第三组。收尾跑第三组并加 `tests/unit/test_rag_jobs.py`。修改索引器的向量操作时补跑 [P5 迁移边界](#p5-迁移边界)中的索引和评测检查。
+回到仓库根目录，前两项预期无匹配，若有结果逐项复核。检查未跟踪的新测试文件。
 
 ```powershell
-uv run --no-sync pytest -q -m "not live" tests/unit/test_rag_jobs.py tests/integration/test_api.py
-uv run --no-sync pytest -q -m "not live" tests/unit/test_indexing.py tests/unit/test_search.py tests/integration/test_database.py tests/integration/test_source_pipeline.py
-uv run --no-sync pytest -q -m "not live" tests/unit/test_source_services.py tests/unit/test_indexing.py tests/unit/test_search.py tests/integration/test_database.py tests/integration/test_source_pipeline.py tests/integration/test_api.py
+rg -n '\.begin\(\) as session\b' backend/app backend/benchmarks backend/tests
+rg -n 'DocumentIndexer\(|HybridSearch\(|TokenAwareTextSplitter\(|SQLiteFTSProvider\(|QueryExpander\(|embedding_provider_factory\(|rerank_provider_factory\(' backend/app/main.py backend/benchmarks/rag/runner/tadaask.py
+git diff --check HEAD
+git status -sb --untracked-files=all
 ```
 
-实施前后分别导出排序后的 `app.openapi()` 比较，基线按当前提交保存并复用，避免覆盖历史证据。Python 只格式化本次改动文件，再执行 `uv run --no-sync ruff check app tests`。契约有变时，按仓库约定对更新后的本地 API（端口 8000）在 `frontend/` 运行 `pnpm update-api`，审查[生成类型](../../frontend/src/shared/api/generated/schema.ts)的差异。前端验证如下。
-
-```powershell
-pnpm test:run tests/unit/console/source-store.test.ts tests/unit/console/source-services.test.ts tests/integration/console/source-flow.test.ts tests/unit/shared/sse.test.ts
-pnpm typecheck
-```
-
-在根目录执行 `git diff --check HEAD`、`git status -sb --untracked-files=all`。每项实施完成后在 [PROGRESS.md](PROGRESS.md) 记录实际基线、行为变化、命令与结果、未验证项和下一步。未经明确授权不提交、不推送，不运行 Live 测试、真实模型或付费服务。
+按步骤更新 [PROGRESS.md](PROGRESS.md)。记录实际基线、文件、测试与临时演练结果、OpenAPI 对照、资源退出顺序、事务与失败证据、指纹与续跑校验结果、各模式逐题差异和未验证项。若 OpenAPI 变化先查明并修复，不靠重新生成前端类型消化意外变更。模拟结果无法验证持久化 Chroma、真实模型质量或性能。未经授权不提交、不推送、不运行 Live 或真实模型，不操作现有数据目录。
 
 ## 保留的后续事项
+
+- **模型预算按运行实例计数。** [控制器](../../backend/benchmarks/rag/runner/control.py) 每次创建从零开始，符合示例配置的当前执行范围。续跑会追加日志，不从历史日志恢复预算。汇总中的调用数对应本次实例，即使召回指标包含历史检查点。修正适配器中声称返回持久化总数的过时说明。跨运行累计限额留待另评。
 
 - 进程强杀可能留下 PROCESSING、PAUSE_REQUESTED。快照哈希无法区分同一内容的不同执行者。租约、崩溃接管、多进程调度、整源跨存储恢复另行设计。
 - `DocumentContent` 的 `uselist=False` 没有对应唯一约束。继续对重复正文报错并回滚，增加唯一约束前先查重并决定冲突处理方式。

@@ -16,7 +16,7 @@ from app.rag.search import HybridSearch
 from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
 from app.rag.utils import JiebaFTSTokenizer
 from app.resources import AppResources, open_resources
-from app.utils import embedding_tokenizer_factory
+from app.utils import EmbeddingTokenizer, embedding_tokenizer_factory
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -35,6 +35,7 @@ class RAGRuntime:
     """
 
     resources: AppResources
+    embedding_tokenizer: EmbeddingTokenizer
     indexer: DocumentIndexer
     searcher: HybridSearch
 
@@ -71,6 +72,7 @@ class RAGRuntime:
         rerank = rerank_provider_factory(settings)
         return cls(
             resources=resources,
+            embedding_tokenizer=tokenizer,
             indexer=DocumentIndexer(
                 store=SQLiteIndexStore(session_factory=sessions),
                 vector_db=resources.vector_db,
