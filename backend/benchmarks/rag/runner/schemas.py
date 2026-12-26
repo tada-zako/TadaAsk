@@ -51,10 +51,10 @@ class RecallRunConfig(BaseModel):
     rebuild_workspace: bool = False
     resume: bool = True
     case_ids: list[str] = Field(default_factory=list)
-    requests_per_minute: int = 20
+    requests_per_minute: int = Field(default=20, gt=0)
     max_model_calls_total: int | None = 100
-    max_attempts: int = 3
-    retry_base_seconds: float = 2.0
+    max_attempts: int = Field(default=3, gt=0)
+    retry_base_seconds: float = Field(default=2.0, ge=0, allow_inf_nan=False)
 
     app: AppConfig = Field(default_factory=AppConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
@@ -83,6 +83,7 @@ class RetrievalRecord(BaseModel):
     """Completed recall checkpoint for one case and search mode."""
 
     index_uid: str | None = None
+    evaluation_fingerprint: str | None = None
     case_id: str
     dataset: str
     question_type: QuestionType

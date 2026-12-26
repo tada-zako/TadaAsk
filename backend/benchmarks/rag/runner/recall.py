@@ -1,8 +1,8 @@
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
-
 
 from ..bundle import audit_bundle, load_jsonl
 from ..models import BenchmarkCase, BenchmarkDocument, QuestionType
@@ -40,39 +40,45 @@ class RecallRunner:
 
     async def run(self) -> dict[str, Any]:
         """Execute one recoverable batch and write aggregate run state."""
-        self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        selected = self._select_cases()
+        if not self.config.resume:
+            self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        selected = _select_cases(self.cases, self.config.case_ids)
         target_cases = {
             case.id: case
             for case in selected
             if case.question_type != QuestionType.UNANSWERABLE
         }
-        # 保留完整检查点文件，仅统计当前模式和选中用例的最新结果
-        completed: dict[str, RetrievalRecord] = {}
-        for record in load_checkpoints(self.results_path, resume=self.config.resume):
-            if record.mode == self.config.mode and record.case_id in target_cases:
-                completed[record.case_id] = record
+        parameters = self.runtime.parameters
+        fingerprint = _evaluation_fingerprint(parameters, self.cases)
+        records = load_checkpoints(self.results_path, resume=self.config.resume)
+        if self.config.resume:
+            if not records:
+                raise ValueError(
+                    "No checkpoints found. Start a new run without --resume"
+                )
+            await self.runtime.reuse_corpus(
+                bundle_dir=self.config.bundle_dir, documents=self.documents
+            )
+            # 即使本次选题与历史记录没有交集，也要核对整个实验
+            if any(
+                record.mode != self.config.mode
+                or record.index_uid != self.runtime.index_uid
+                or record.evaluation_fingerprint != fingerprint
+                for record in records
+            ):
+                raise ValueError(
+                    "Incompatible checkpoint. Start a new run without --resume"
+                )
+        elif target_cases:
+            await self.runtime.prepare_corpus(
+                bundle_dir=self.config.bundle_dir, documents=self.documents
+            )
+
+        completed = {r.case_id: r for r in records if r.case_id in target_cases}
         pending_cases = [
             case for key, case in target_cases.items() if key not in completed
         ]
         stopped_by_limit = False
-        if completed:
-            await self.runtime.reuse_corpus(
-                bundle_dir=self.config.bundle_dir, documents=self.documents
-            )
-            if any(
-                record.index_uid != self.runtime.index_uid
-                for record in completed.values()
-            ):
-                raise ValueError(
-                    "Checkpoints belong to another index. Use a new run_dir or resume=false"
-                )
-        elif pending_cases:
-            await self.runtime.prepare_corpus(
-                bundle_dir=self.config.bundle_dir,
-                documents=self.documents,
-            )
-
         for case in pending_cases:
             try:
                 outcome = await self.runtime.retrieve(
@@ -89,6 +95,7 @@ class RecallRunner:
             )
             record = RetrievalRecord(
                 index_uid=self.runtime.index_uid,
+                evaluation_fingerprint=fingerprint,
                 case_id=case.id,
                 dataset=case.dataset,
                 question_type=case.question_type,
@@ -111,6 +118,8 @@ class RecallRunner:
         summary = summarize_records(list(completed.values()), self.config.mode)
         summary.update(
             {
+                "run_id": self.config.run_dir.name,
+                "parameters": parameters,
                 "status": status,
                 "target_case_count": len(target_cases),
                 "completed_case_count": len(completed),
@@ -128,30 +137,45 @@ class RecallRunner:
         )
         return {**summary, "summary_path": str(self.summary_path)}
 
-    def _select_cases(self) -> list[BenchmarkCase]:
-        selected_ids = set(self.config.case_ids)
-        if selected_ids:
-            known_ids = {case.id for case in self.cases}
-            if missing_ids := selected_ids.difference(known_ids):
-                raise ValueError(f"unknown benchmark case ids: {sorted(missing_ids)}")
-            return [case for case in self.cases if case.id in selected_ids]
-        return self.cases
+
+def _evaluation_fingerprint(
+    parameters: dict[str, Any], cases: list[BenchmarkCase]
+) -> str:
+    from app.utils.cache_keys import stable_hash
+
+    # 全部可回答题决定实验条件，选题和调用预算只影响本次执行
+    return stable_hash(
+        {
+            "parameters": parameters,
+            "cases": [
+                [
+                    case.id,
+                    case.expected_standalone_query or case.question,
+                    [e.model_dump(mode="json") for e in case.gold_evidence],
+                ]
+                for case in sorted(cases, key=lambda c: c.id)
+                if case.question_type != QuestionType.UNANSWERABLE
+            ],
+        }
+    )
 
 
-async def run_recall(config_path: Path) -> dict[str, Any]:
-    """Run one in-process TadaAsk recall benchmark batch."""
-    config = load_recall_config(config_path)
+def _select_cases(
+    cases: list[BenchmarkCase], case_ids: list[str]
+) -> list[BenchmarkCase]:
+    selected_ids = set(case_ids)
+    if not selected_ids:
+        return cases
+    if missing_ids := selected_ids.difference(case.id for case in cases):
+        raise ValueError(f"unknown benchmark case ids: {sorted(missing_ids)}")
+    return [case for case in cases if case.id in selected_ids]
 
-    # 全新运行不复用之前的检查点和调用日志
-    if not config.resume:
-        for path in (
-            config.run_dir / "recall.jsonl",
-            config.run_dir / "model-calls.jsonl",
-            config.run_dir / "recall-summary.json",
-        ):
-            path.unlink(missing_ok=True)
 
-    return await _run_config(config)
+async def run_recall(
+    config_path: Path, *, resume_id: str | None = None, rebuild: bool = False
+) -> dict[str, Any]:
+    config = load_recall_config(config_path, resume_id=resume_id, rebuild=rebuild)
+    return await _run_config(config, formal=True)
 
 
 async def run_smoke(resource_root: Path) -> dict[str, Any]:
@@ -174,11 +198,55 @@ async def run_smoke(resource_root: Path) -> dict[str, Any]:
     return summary
 
 
-async def _run_config(config: RecallRunConfig) -> dict[str, Any]:
+def _start_run(
+    config: RecallRunConfig,
+    cases: list[BenchmarkCase],
+    documents: list[BenchmarkDocument],
+) -> None:
+    """在打开工作区前核对清单和选题，为新实验独占创建结果目录"""
+    selected = _select_cases(cases, config.case_ids)
+    document_ids = {d.id for d in documents}
+    if (
+        not documents
+        or len(document_ids) != len(documents)
+        or len({c.id for c in cases}) != len(cases)
+    ):
+        raise ValueError("Expected a non-empty corpus and unique document and case IDs")
+    if config.rebuild_workspace and not any(
+        c.question_type != QuestionType.UNANSWERABLE for c in selected
+    ):
+        raise ValueError("Cannot rebuild without an answerable case")
+    for case in cases:
+        for evidence in case.gold_evidence:
+            if evidence.document_id not in document_ids:
+                raise ValueError(
+                    f"Unknown evidence document {evidence.document_id} for {case.id}"
+                )
+    for doc in documents:
+        path = (config.bundle_dir / doc.relative_path).resolve()
+        if not path.is_relative_to(config.bundle_dir) or not path.is_file():
+            raise ValueError(f"Invalid or missing document file: {doc.id}")
+    if config.resume:
+        if not (config.workspace_dir / "index.json").is_file():
+            raise ValueError("Missing index.json. Start a new run without --resume")
+    else:
+        config.run_dir.mkdir(parents=True, exist_ok=False)
+    print(
+        f"run_id={config.run_dir.name} run_dir={config.run_dir}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+async def _run_config(
+    config: RecallRunConfig, *, formal: bool = False
+) -> dict[str, Any]:
     from .tadaask import TadaAskRuntime
 
     cases = load_jsonl(config.bundle_dir / "cases.jsonl", BenchmarkCase)
     documents = load_jsonl(config.bundle_dir / "documents.jsonl", BenchmarkDocument)
+    if formal:
+        _start_run(config, cases, documents)
     async with TadaAskRuntime.open(config) as runtime:
         return await RecallRunner(
             config=config,

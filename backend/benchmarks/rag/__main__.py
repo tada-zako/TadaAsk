@@ -95,6 +95,18 @@ def main() -> int:
         default=PACKAGE_ROOT / "recall.toml",
     )
 
+    action = recall_parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--resume",
+        metavar="RUN_ID",
+        help="Continue a compatible run by directory name.",
+    )
+    action.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Rebuild the benchmark workspace and start a new run.",
+    )
+
     args = parser.parse_args()
     exit_code = 0
     if args.command == "download":
@@ -125,7 +137,9 @@ def main() -> int:
             if result["status"] != "completed":
                 exit_code = 1
         else:
-            result = asyncio.run(run_recall(args.config))
+            result = asyncio.run(
+                run_recall(args.config, resume_id=args.resume, rebuild=args.rebuild)
+            )
     print(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2))
     return exit_code
 

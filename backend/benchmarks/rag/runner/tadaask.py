@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence, TypeVar, cast
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from pydantic import BaseModel, Field, ValidationError
 
 from ..models import BenchmarkDocument
+from .config import rebuild_target
 from .control import ModelCallController, ModelCallLimitReached
 from .schemas import (
     BenchmarkSearchMode,
@@ -20,7 +21,6 @@ from .schemas import (
     RecallRunConfig,
     RetrievalOutcome,
     RetrievedChunk,
-    SearchConfig,
 )
 
 if TYPE_CHECKING:
@@ -29,12 +29,10 @@ if TYPE_CHECKING:
     from app.providers.factory import FullCompleter
     from app.rag import VectorDatabase
     from app.services.indexing import SourceItemIndexingService
-    from app.rag.search import HybridSearch, SearchSourceRef
+    from app.rag.search import HybridSearch, HybridSearchOptions, SearchSourceRef
     from app.storage import FileStorage
 
 
-BACKEND_ROOT = Path(__file__).resolve().parents[3]
-DATA_ROOT = BACKEND_ROOT / "data" / "benchmarks" / "rag"
 ResultModel = TypeVar("ResultModel", bound=BaseModel)
 
 
@@ -54,9 +52,7 @@ class _IndexManifest(BaseModel):
 
 
 def _invalid_index(reason: str) -> ValueError:
-    return ValueError(
-        f"{reason}. Use a new workspace or confirm rebuild_workspace=true"
-    )
+    return ValueError(f"{reason}. Use a new workspace or run recall --rebuild")
 
 
 def _read_document(bundle_dir: Path, document: BenchmarkDocument) -> bytes:
@@ -124,7 +120,9 @@ class TadaAskRuntime:
         workspace_dir: Path,
         index_options: dict[str, str | int],
         mode: BenchmarkSearchMode,
-        search: SearchConfig,
+        search: HybridSearchOptions,
+        rerank: dict[str, str] | None,
+        query_expansion: dict[str, str] | None,
         session_factory: async_sessionmaker[AsyncSession],
         vector_db: VectorDatabase,
         file_storage: FileStorage,
@@ -137,6 +135,12 @@ class TadaAskRuntime:
         self._index_options = index_options
         self._mode = mode
         self._search = search
+        self.parameters = {
+            "index": index_options,
+            "search": search.model_dump(mode="json"),
+            "rerank": rerank,
+            "query_expansion": query_expansion,
+        }
         self._session_factory = session_factory
         self._vector_db = vector_db
         self._file_storage = file_storage
@@ -151,23 +155,12 @@ class TadaAskRuntime:
     @asynccontextmanager
     async def open(cls, config: RecallRunConfig) -> AsyncIterator["TadaAskRuntime"]:
         from app.core.config import Settings
+        from app.core.constants import SearchMode
         from app.rag.runtime import RAGRuntime
+        from app.rag.search import HybridSearchOptions
 
-        checkpoints = config.run_dir / "recall.jsonl"
-        if (
-            config.rebuild_workspace
-            and config.resume
-            and checkpoints.is_file()
-            and checkpoints.stat().st_size
-        ):
-            raise ValueError(
-                "Cannot rebuild and resume existing checkpoints. Use a new run_dir or resume=false"
-            )
-        if config.rebuild_workspace and config.workspace_dir.exists():
-            config.workspace_dir.relative_to(DATA_ROOT)
-            if config.workspace_dir == DATA_ROOT:
-                raise ValueError("benchmark workspace must be below the RAG data root")
-            shutil.rmtree(config.workspace_dir)
+        if config.rebuild_workspace and config.resume:
+            raise ValueError("Choose either --rebuild or --resume")
         # 只覆盖当前工作区配置，不修改进程环境或其他实例
         settings = Settings(
             sqlite_database_path=str(config.workspace_dir / "database" / "sqlite.db"),
@@ -185,9 +178,23 @@ class TadaAskRuntime:
             "chunk_window_tokens": settings.chunk_window_tokens,
             "splitter_strategy": "ast",
         }
-        config.run_dir.mkdir(parents=True, exist_ok=True)
+        search = HybridSearchOptions(
+            mode=SearchMode(config.mode.value), **config.search.model_dump()
+        )
+        rerank = (
+            {
+                "backend": settings.rerank_backend,
+                "model_name": settings.rerank_model_name,
+            }
+            if search.rerank_enabled
+            else None
+        )
+        if config.rebuild_workspace:
+            target = rebuild_target(config)
+            if target.exists():
+                shutil.rmtree(target)
         async with RAGRuntime.open(settings=settings, migrate=True) as rag:
-            yield cls._build(config, rag, index_options)
+            yield cls._build(config, rag, index_options, search, rerank)
 
     @classmethod
     def _build(
@@ -195,6 +202,8 @@ class TadaAskRuntime:
         config: RecallRunConfig,
         rag: RAGRuntime,
         index_options: dict[str, str | int],
+        search: HybridSearchOptions,
+        rerank: dict[str, str] | None,
     ) -> "TadaAskRuntime":
         from app.ingestion.parser import create_default_file_parser_factory
         from app.services.indexing import (
@@ -217,6 +226,7 @@ class TadaAskRuntime:
         if config.mode == BenchmarkSearchMode.FAST:
             model_calls = None
             completer = None
+            expansion = None
         else:
             model_calls = ModelCallController(
                 log_path=config.run_dir / "model-calls.jsonl",
@@ -225,14 +235,16 @@ class TadaAskRuntime:
                 max_attempts=config.max_attempts,
                 retry_base_seconds=config.retry_base_seconds,
             )
-            completer = cls._create_completer(
-                cast(QueryExpansionConfig, config.query_expansion)
-            )
+            model = cast(QueryExpansionConfig, config.query_expansion)
+            completer = cls._create_completer(model)
+            expansion = {"provider": model.provider, "model": model.model}
         return cls(
             workspace_dir=config.workspace_dir,
             index_options=index_options,
             mode=config.mode,
-            search=config.search,
+            search=search,
+            rerank=rerank,
+            query_expansion=expansion,
             session_factory=sessions,
             vector_db=resources.vector_db,
             file_storage=resources.file_storage,
@@ -387,7 +399,10 @@ class TadaAskRuntime:
         )
         if len({doc.id for doc in documents}) != len(documents):
             raise ValueError("Duplicate benchmark document id")
-        incomplete = "Incomplete benchmark index. Rebuild the workspace before retrying"
+        incomplete = (
+            "Incomplete benchmark index. Rebuild the workspace with "
+            "recall --rebuild or use a new workspace"
+        )
         async with self._session_factory() as session:
             if await SourceCRUD(session).get_source_by_name(source_data.source_name):
                 raise RuntimeError(incomplete)
@@ -453,7 +468,8 @@ class TadaAskRuntime:
         ):
             raise RuntimeError(
                 f"benchmark document indexing incomplete: expected={expected}, "
-                f"counters={final_counters}. Rebuild the workspace before retrying"
+                f"counters={final_counters}. Rebuild the workspace with "
+                "recall --rebuild or use a new workspace"
             )
 
         index = _IndexManifest(
@@ -481,9 +497,6 @@ class TadaAskRuntime:
         if self._source_ref is None:
             raise RuntimeError("benchmark corpus has not been prepared")
 
-        from app.core.constants import SearchMode
-        from app.rag.search import HybridSearchOptions
-
         attempts_before = self.model_call_attempts
         completer = (
             _ControlledCompleter(
@@ -499,14 +512,7 @@ class TadaAskRuntime:
             results = await self._search_service.search(
                 query=query,
                 sources=[self._source_ref],
-                options=HybridSearchOptions(
-                    mode=SearchMode(self._mode.value),
-                    top_k=self._search.top_k,
-                    rerank_enabled=self._search.rerank_enabled,
-                    fts_k=self._search.fts_k,
-                    vector_k=self._search.vector_k,
-                    rerank_k=self._search.rerank_k,
-                ),
+                options=self._search,
                 completer=completer,
             )
         except ModelCallLimitReached as exc:
