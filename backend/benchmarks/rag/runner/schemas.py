@@ -82,6 +82,7 @@ class RetrievalOutcome(BaseModel):
 class RetrievalRecord(BaseModel):
     """Completed recall checkpoint for one case and search mode."""
 
+    index_uid: str | None = None
     case_id: str
     dataset: str
     question_type: QuestionType

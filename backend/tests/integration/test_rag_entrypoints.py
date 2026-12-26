@@ -89,7 +89,9 @@ async def test_web_lifespan(tmp_path: Path) -> None:
 
 
 def markdown(root: Path, name: str, text: str) -> BenchmarkDocument:
-    path = root / f"{name}.md"
+    bundle = root / "bundle"
+    bundle.mkdir(exist_ok=True)
+    path = bundle / f"{name}.md"
     path.write_text(text, encoding="utf-8")
     return BenchmarkDocument(
         id=name,
@@ -104,8 +106,9 @@ def markdown(root: Path, name: str, text: str) -> BenchmarkDocument:
 @asynccontextmanager
 async def open_benchmark(root: Path, workspace: OfflineWorkspace):
     directory = root / "workspace"
+    bundle = root / "bundle"
     config = RecallRunConfig(
-        bundle_dir=root,
+        bundle_dir=bundle,
         workspace_dir=directory,
         run_dir=root / "run",
         mode="fast",
@@ -171,8 +174,12 @@ async def test_benchmark_build_search_and_reuse(tmp_path: Path) -> None:
     ]
     path = tmp_path / "workspace" / "index.json"
     async with open_benchmark(tmp_path, workspace) as runtime:
-        await runtime.prepare_corpus(bundle_dir=tmp_path, documents=documents)
+        await runtime.prepare_corpus(
+            bundle_dir=tmp_path / "bundle", documents=documents
+        )
         manifest = json.loads(path.read_text(encoding="utf-8"))
+        assert len(manifest["fingerprint"]) == 64
+        assert runtime.index_uid == manifest["source"]["uid"]
         async with runtime._session_factory() as session:
             items = (await session.scalars(select(SourceItem))).all()
             assert len(items) == 2
@@ -215,7 +222,9 @@ async def test_benchmark_build_search_and_reuse(tmp_path: Path) -> None:
                 wraps=runtime._file_storage.save_file,
             ) as save,
         ):
-            await runtime.prepare_corpus(bundle_dir=tmp_path, documents=documents)
+            await runtime.prepare_corpus(
+                bundle_dir=tmp_path / "bundle", documents=documents
+            )
             create.assert_not_called()
             save.assert_not_called()
         assert len(workspace.embedding.document_calls) == calls
@@ -234,7 +243,9 @@ async def test_benchmark_index_failure(tmp_path: Path) -> None:
             side_effect=RuntimeError("offline failure"),
         ) as embed:
             with pytest.raises(RuntimeError, match="Rebuild the workspace"):
-                await runtime.prepare_corpus(bundle_dir=tmp_path, documents=[document])
+                await runtime.prepare_corpus(
+                    bundle_dir=tmp_path / "bundle", documents=[document]
+                )
             embed.assert_called_once()
         async with runtime._session_factory() as session:
             assert (
