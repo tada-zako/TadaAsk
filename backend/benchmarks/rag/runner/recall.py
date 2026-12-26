@@ -1,9 +1,10 @@
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 
-from ..bundle import load_jsonl
+from ..bundle import audit_bundle, load_jsonl
 from ..models import BenchmarkCase, BenchmarkDocument, QuestionType
 from .config import load_recall_config
 from .results import (
@@ -12,7 +13,7 @@ from .results import (
     score_retrieval,
     summarize_records,
 )
-from .schemas import RecallRunConfig, RetrievalRecord
+from .schemas import BenchmarkSearchMode, RecallRunConfig, RetrievalRecord
 from .tadaask import RetrievalLimitReached
 
 if TYPE_CHECKING:
@@ -150,6 +151,30 @@ async def run_recall(config_path: Path) -> dict[str, Any]:
         ):
             path.unlink(missing_ok=True)
 
+    return await _run_config(config)
+
+
+async def run_smoke(resource_root: Path) -> dict[str, Any]:
+    """用内置数据包试跑完整检索流程，退出后仅保留终端报告"""
+    bundle = resource_root / "smoke"
+    audit_bundle(bundle, resource_root / "configs" / "smoke.json")
+    with TemporaryDirectory(prefix="tadaask-smoke-") as directory:
+        root = Path(directory)
+        config = RecallRunConfig(
+            bundle_dir=bundle,
+            workspace_dir=root / "workspace",
+            run_dir=root / "run",
+            mode=BenchmarkSearchMode.FAST,
+            resume=False,
+            rebuild_workspace=False,
+        )
+        summary = await _run_config(config)
+    for key in ("run_id", "workspace_dir", "results_path", "summary_path"):
+        summary.pop(key, None)
+    return summary
+
+
+async def _run_config(config: RecallRunConfig) -> dict[str, Any]:
     from .tadaask import TadaAskRuntime
 
     cases = load_jsonl(config.bundle_dir / "cases.jsonl", BenchmarkCase)
