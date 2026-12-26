@@ -1,14 +1,11 @@
 import asyncio
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
 
-from app.core.config import Settings
 from app.core.constants import SearchMode, SourceType
 from app.core.constants import SourceItemProcessStatus as Status
 from app.crud import SourceCRUD
@@ -20,97 +17,9 @@ from app.rag.runtime import RAGRuntime
 from app.rag.search import HybridSearchOptions, SearchSourceRef
 from app.rag.storage import SQLiteSearchReader
 from app.resources import open_resources
-from tests.helpers import FakeEmbeddingProvider, FakeRerankProvider, FakeVectorDatabase
+from tests.helpers import OfflineWorkspace
 
 pytestmark = pytest.mark.integration
-
-
-class CharacterTokenizer:
-    def tokenize(self, text: str) -> list[int]:
-        return list(map(ord, text))
-
-    def detokenize(self, tokens: list[int]) -> str:
-        return "".join(map(chr, tokens))
-
-
-class OfflineWorkspace:
-    def __init__(self, root: Path) -> None:
-        self.settings = Settings(
-            _env_file=None,
-            sqlite_database_path=str(root / "runtime.sqlite3"),
-            upload_folder_path=str(root / "uploads"),
-            chromadb_path=str(root / "vectors"),
-            file_storage_backend="local",
-            vector_store_perf="chromadb",
-            embedding_backend="fastembed",
-            embedding_model_name="test-embedding",
-            rerank_backend="fastembed",
-            rerank_model_name="test-rerank",
-            hf_hub_cache_dir=str(root / "hf"),
-            fastembed_model_cache_dir=str(root / "fastembed"),
-            chunk_size_tokens=64,
-            chunk_overlap_tokens=8,
-            chunk_window_tokens=16,
-        )
-        self.vectors = FakeVectorDatabase()
-        self.embedding = FakeEmbeddingProvider()
-        self.closed: list[str] = []
-
-    @contextmanager
-    def offline(self) -> Iterator[None]:
-        close_database = Database.close
-        close_vectors = self.vectors.close
-
-        async def record_database_close(db: Database) -> None:
-            self.closed.append("database")
-            await close_database(db)
-
-        def record_vector_close() -> None:
-            self.closed.append("vectors")
-            close_vectors()
-
-        # 保留真实工厂及资源生命周期，只替换外部依赖并记录关闭顺序
-        with (
-            patch.object(Database, "close", record_database_close),
-            patch.object(self.vectors, "close", record_vector_close),
-            patch(
-                "app.rag.chromadb.ChromaDB", return_value=self.vectors
-            ) as self.vector_ctor,
-            patch(
-                "app.utils.tokenizer.HuggingFaceTokenizer",
-                return_value=CharacterTokenizer(),
-            ) as self.tokenizer_ctor,
-            patch(
-                "app.rag.embedding.FastEmbeddingAdapter", return_value=self.embedding
-            ) as self.embedding_ctor,
-            patch(
-                "app.rag.rerank.FastRerankAdapter", return_value=FakeRerankProvider()
-            ) as self.rerank_ctor,
-        ):
-            yield
-
-    def check_assembly(self, runtime: RAGRuntime) -> None:
-        settings = self.settings
-        self.vector_ctor.assert_called_once_with(Path(settings.chromadb_path))
-        self.tokenizer_ctor.assert_called_once_with(
-            model_name=settings.embedding_model_name,
-            cache_dir=settings.hf_hub_cache_dir,
-        )
-        self.embedding_ctor.assert_called_once_with(
-            model_name=settings.embedding_model_name,
-            cache_dir=settings.fastembed_model_cache_dir,
-        )
-        self.rerank_ctor.assert_called_once_with(
-            model_name=settings.rerank_model_name,
-            cache_dir=settings.fastembed_model_cache_dir,
-        )
-        splitter = runtime.indexer.text_splitter
-        assert splitter.chunk_tokens == settings.chunk_size_tokens
-        assert splitter.overlap_tokens == settings.chunk_overlap_tokens
-        assert splitter.window_tokens == settings.chunk_window_tokens
-        assert splitter.splitter_strategy == "ast"
-        assert runtime.indexer.embedding is runtime.searcher.embedding is self.embedding
-        assert runtime.indexer.vector_db is runtime.searcher.vector_db is self.vectors
 
 
 async def run_round_trip(root: Path) -> None:

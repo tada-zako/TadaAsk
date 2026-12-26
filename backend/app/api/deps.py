@@ -17,14 +17,7 @@ from app.crud import (
 from app.storage import FileStorage
 from app.ingestion.parser import FileParserFactory
 from app.ingestion.crawler import WebCrawler, HTMLPageParser
-from app.rag import (
-    VectorDatabase,
-    TextSplitter,
-    FTSProvider,
-    EmbeddingProvider,
-    RerankProvider,
-    QueryExpander,
-)
+from app.rag import VectorDatabase
 from app.utils import TokenCounter
 from app.services.sources import (
     SourceService,
@@ -87,31 +80,6 @@ def get_vector_db(request: Request) -> VectorDatabase:
 def get_generation_registry(request: Request) -> GenerationRegistry:
     """返回全局挂载的 GenerationRegistry 实例"""
     return request.app.state.generation_registry
-
-
-def get_text_splitter(request: Request) -> TextSplitter:
-    """返回全局挂载的文本分割器实例"""
-    return request.app.state.text_splitter
-
-
-def get_fts_provider(request: Request) -> FTSProvider:
-    """返回全局挂载的全文检索服务实例"""
-    return request.app.state.fts_search_provider
-
-
-def get_embedding_provider(request: Request) -> EmbeddingProvider:
-    """返回全局挂载的向量化服务实例"""
-    return request.app.state.embedding
-
-
-def get_query_expander(request: Request) -> QueryExpander:
-    """返回全局挂载的查询扩展服务实例"""
-    return request.app.state.query_expander
-
-
-def get_rerank_provider(request: Request) -> RerankProvider:
-    """返回全局挂载的重排序服务实例"""
-    return request.app.state.rerank
 
 
 def get_file_storage(request: Request) -> FileStorage:
@@ -350,11 +318,7 @@ FileStorageDeps = Annotated[FileStorage, Depends(get_file_storage)]
 
 VectorDBDeps = Annotated[VectorDatabase, Depends(get_vector_db)]
 GenerationRegistryDeps = Annotated[GenerationRegistry, Depends(get_generation_registry)]
-TextSplitterDeps = Annotated[TextSplitter, Depends(get_text_splitter)]
-FTSProviderDeps = Annotated[FTSProvider, Depends(get_fts_provider)]
-EmbeddingProviderDeps = Annotated[EmbeddingProvider, Depends(get_embedding_provider)]
-QueryExpanderDeps = Annotated[QueryExpander, Depends(get_query_expander)]
-RerankProviderDeps = Annotated[RerankProvider, Depends(get_rerank_provider)]
+
 FileParserFactoryDeps = Annotated[FileParserFactory, Depends(get_file_parser_factory)]
 WebCrawlerDeps = Annotated[WebCrawler, Depends(get_web_crawler)]
 HTMLPageParserDeps = Annotated[HTMLPageParser, Depends(get_html_page_parser)]

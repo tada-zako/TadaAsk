@@ -30,28 +30,14 @@ from app.ingestion.parser import (
     create_default_file_parser_factory,
 )
 from app.ingestion.crawler import WebCrawler, HTMLPageParser
-from app.rag import (
-    TextSplitter,
-    TokenAwareTextSplitter,
-    embedding_provider_factory,
-    EmbeddingProvider,
-    QueryExpander,
-    rerank_provider_factory,
-    RerankProvider,
-    FTSProvider,
-    SQLiteFTSProvider,
-)
-from app.rag.utils import FTSTokenizer, JiebaFTSTokenizer
-from app.utils import embedding_tokenizer_factory, EmbeddingTokenizer, TokenCounter
+from app.rag.runtime import RAGRuntime
+from app.utils import TokenCounter
 from app.services.chat import (
     ChatOrchestratorService,
     CompactionService,
     ContextBuilder,
     GenerationRegistry,
 )
-from app.rag.indexing import DocumentIndexer
-from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
-from app.rag.search import HybridSearch
 from app.services.search import RAGRetrievalService
 from app.services.model_profiles import ModelProfileService
 from app.services.indexing import (
@@ -236,55 +222,8 @@ async def _initialize_services(
     vector_db = resources.vector_db
     app.state.vector_db = vector_db
 
-    # 创建 embedding tokenizer 实例
-    embedding_tokenizer: EmbeddingTokenizer = embedding_tokenizer_factory(
-        embedding_mode=app_settings.embedding_backend,
-        model_name=app_settings.embedding_model_name,
-        cache_dir=app_settings.hf_hub_cache_dir,
-    )
-
-    # 挂载文本分割器实例
-    text_splitter: TextSplitter = TokenAwareTextSplitter(
-        tokenizer=embedding_tokenizer,
-        chunk_tokens=app_settings.chunk_size_tokens,
-        overlap_tokens=app_settings.chunk_overlap_tokens,
-        window_tokens=app_settings.chunk_window_tokens,
-        splitter_strategy="ast",
-    )
-    app.state.text_splitter = text_splitter
-
-    # 创建 FTS 分词器实例
-    fts_tokenizer: FTSTokenizer = JiebaFTSTokenizer(
-        cut_all=False,
-        use_hmm=True,
-        stop_words_file=None,
-        jieba_stop_words_path=None,
-        jieba_idf_path=None,
-    )
-
-    # 挂载 FTS Search Provider 实例
-    fts_search_provider: FTSProvider = SQLiteFTSProvider(tokenizer=fts_tokenizer)
-    app.state.fts_search_provider = fts_search_provider
-
-    # 挂载 EmbeddingProvider 实例
-    embedding_provider: EmbeddingProvider = embedding_provider_factory(
-        settings=app_settings
-    )
-    app.state.embedding = embedding_provider
-    # 挂载 QueryExpander 实例
-    query_expander: QueryExpander = QueryExpander(
-        prompt_version="prompt_v1",
-        cache_enabled=True,
-        cache_size=512,
-        ttl_seconds=3600,
-    )
-    app.state.query_expander = query_expander
-    # 挂载 RerankProvider 实例
-    rerank_provider: RerankProvider = rerank_provider_factory(settings=app_settings)
-    app.state.rerank = rerank_provider
-
-    # 挂载 TokenCounter 实例
-    token_counter = TokenCounter(tokenizer=embedding_tokenizer)
+    rag = RAGRuntime.from_resources(settings=app_settings, resources=resources)
+    token_counter = TokenCounter(tokenizer=rag.embedding_tokenizer)
     app.state.token_counter = token_counter
 
     # ======= Chat / RAG 在线对话服务挂载 =======
@@ -297,19 +236,10 @@ async def _initialize_services(
     )
     app.state.compaction_service = compaction_service
 
-    hybrid_search_service = HybridSearch(
-        reader=SQLiteSearchReader(
-            session_factory=session_factory, fts_provider=fts_search_provider
-        ),
-        vector_db=vector_db,
-        query_expander=query_expander,
-        embedding=embedding_provider,
-        rerank_provider=rerank_provider,
-    )
-    app.state.hybrid_search_service = hybrid_search_service
+    app.state.hybrid_search_service = rag.searcher
 
     rag_retrieval_service = RAGRetrievalService(
-        hybrid_search_service=hybrid_search_service,
+        hybrid_search_service=rag.searcher,
         token_counter=token_counter,
     )
     app.state.rag_retrieval_service = rag_retrieval_service
@@ -330,13 +260,7 @@ async def _initialize_services(
             file_storage=file_storage,
             file_parser_factory=file_parser_factory,
         ),
-        indexer=DocumentIndexer(
-            store=SQLiteIndexStore(session_factory=session_factory),
-            vector_db=vector_db,
-            text_splitter=text_splitter,
-            embedding=embedding_provider,
-            tokenize_for_index=fts_search_provider.tokenize_for_index,
-        ),
+        indexer=rag.indexer,
     )
     app.state.source_item_indexing_service = indexing_service
     app.state.source_item_deletion_service = SourceItemDeletionService(
