@@ -1,10 +1,28 @@
 # TadaAsk 后端架构升级进度
 
-**P5 已随 PR #25 合入 `main@06968ccb`。** 下一项为 Benchmark 单轮优化，尚未实施。
+**Benchmark 单轮优化已在本地分支 `codex/benchmark-run-workflow` 完成。** 从 PR #25 合入后的 `main@06968ccb` 创建分支，先以 `bb4ba0b2` 单独提交 PLAN 和 PROGRESS。未推送。
 
 ## 下一会话从这里开始
 
-先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [Benchmark 单轮优化](PLAN.md#benchmark-单轮优化)。本轮一起交付 Smoke 试跑、[正式评测的启动与目录简化](PLAN.md#正式评测的启动方式与目录)、参数记录和续跑校验。默认复用索引并另存成绩，`--resume <run-id>` 与 `--rebuild` 互斥。P5 已完成，无需重复迁移。此轮只核对源码并更新规划文档，未修改代码或运行测试。
+先读 [AGENTS.md](../../AGENTS.md) 和本地约定。[Benchmark 单轮优化](PLAN.md#benchmark-单轮优化) 已实施，使用方式见 [README](../../backend/benchmarks/rag/README.md)。正式运行前请从本地 TOML 的 `[benchmark]` 移除 `run_dir`、`resume`、`rebuild_workspace`。P5 索引可继续使用，旧检查点缺实验指纹，保留旧成绩并用 `recall` 新开实验即可。后续事项见 [PLAN](PLAN.md#保留的后续事项)，尚未选择下一项。
+
+## Benchmark 单轮优化交付
+
+### 代码与使用方式
+
+- `0ec1e8ea` 新增 [smoke 命令](../../backend/benchmarks/rag/__main__.py)。校验内置数据包后在独立临时目录执行 Fast，和正式评测共用数据加载、适配器及运行器。退出时清理目录，终端报告不含临时路径和运行 ID。异常或未完成时退出码非零。
+- `234e1f82` [配置加载](../../backend/benchmarks/rag/runner/config.py) 接收命令行意图。普通运行校验并复用已有索引，按模式和 UTC 微秒时间独占创建新结果目录，运行前向标准错误输出 ID 和路径。[运行器](../../backend/benchmarks/rag/runner/recall.py) 在打开工作区前核对清单、文件和选题。显式重建限项目专用工作区，入口预检并在删除前再次核对路径和工作区标记。
+- 同一提交中，[适配器](../../backend/benchmarks/rag/runner/tadaask.py) 复用实际检索选项，按白名单提供建库、检索、重排及扩展参数。汇总写入参数和运行 ID。每条新成绩绑定完整可回答题集、有效查询、证据和参数的指纹。续跑只复用正式索引，检查全部记录的模式、索引 UID 和实验指纹后才允许补题或更新汇总。保留 P5 清单格式和评分口径。
+- `cfdf9d02` 更新 README 及 [示例 TOML](../../backend/benchmarks/rag/recall.example.toml)。未改本地 TOML、应用、数据库结构、Web 或前端。仅调整已有运行器测试的替身与旧配置输入，未新增持久测试。
+
+### 验证结果
+
+- 按 [验收命令](PLAN.md#验收与交接) 在 backend 格式化 6 个改动的 Python 文件，应用与测试、指定评测文件的 Ruff 检查均通过。`uv run --no-sync pytest -q -m "not live" benchmarks/tests tests/integration/test_rag_entrypoints.py` 通过 11 项。静态 validate、smoke 和 recall 的帮助输出及 Git 差异检查通过。
+- 临时演练在进程内调用真实 CLI，使用隔离 SQLite、FTS、文件存储和模拟模型、内存向量库。两次 Smoke 分别建库 8 篇、完成 9 题、跳过 1 题、扩展调用 0 次。未读正式 TOML，未创建扩展模型，退出后目录均清除。建集合报错时异常传出，模拟 partial 时返回非零。
+- 最小 Fast 配置连跑两次，共用索引 UID，结果 ID 不同，首轮文件保持原样。模拟目录名冲突未覆盖成绩。核对标准错误的 ID 和路径、JSON 与落盘汇总，Fast、Adaptive、Full 的扩展参数符合预期，未写入连接地址或凭据。块长 128 且重叠显式为 0 时记录 19，关闭重排时记录为空。
+- Full 两题预算 1 时仅完成一题，调整预算后按 ID 续跑仅补一题。缩小选题、改选新题、恢复全量及全部命中均通过。部分、全部、零题重叠三种情况下分别修改召回参数、有效查询、证据，九种组合均拒绝且未新增检索、嵌入或改写原结果。旧检查点、缺清单、重建后的旧 UID 均被拒绝。
+- 旧配置、错误 ID、互斥选项、无效或仅不可回答的重建选题、工作区根目录、非空无标记目录、结果或数据包重叠、外部重建和 Windows Junction 跳转均被拒绝。临时标记可识别。外部目录可普通建库及复用。仅在临时根目录执行重建，核对删除目标、新结果目录和历史成绩。Junction 演练因沙箱不允许创建链接，获准后在独立临时目录完成。
+- 未运行 Live、全量测试、真实模型、公开数据下载或既有工作区评测。模拟向量库仅验证同进程复用，未验证 Chroma 跨进程持久化、模型质量或性能。服务地址、同名模型权重和代码变化不参与续跑校验。
 
 ## P5 迁移与验收
 
