@@ -23,8 +23,7 @@ from .schemas import (
 )
 
 if TYPE_CHECKING:
-    from app.core.config import Settings
-    from app.resources import AppResources
+    from app.rag.runtime import RAGRuntime
     from app.providers.base import Message, ModelSettings
     from app.providers.factory import FullCompleter
     from app.rag import VectorDatabase
@@ -121,7 +120,7 @@ class TadaAskRuntime:
     @asynccontextmanager
     async def open(cls, config: RecallRunConfig) -> AsyncIterator["TadaAskRuntime"]:
         from app.core.config import Settings
-        from app.resources import open_resources
+        from app.rag.runtime import RAGRuntime
 
         if config.rebuild_workspace and config.workspace_dir.exists():
             config.workspace_dir.relative_to(DATA_ROOT)
@@ -136,83 +135,28 @@ class TadaAskRuntime:
             **config.app.model_dump(),
         )
         config.run_dir.mkdir(parents=True, exist_ok=True)
-        async with open_resources(
-            settings.database_config(), settings.storage_config(), migrate=True
-        ) as resources:
-            yield cls._build(config, settings, resources)
+        async with RAGRuntime.open(settings=settings, migrate=True) as rag:
+            yield cls._build(config, rag)
 
     @classmethod
-    def _build(
-        cls, config: RecallRunConfig, settings: Settings, resources: AppResources
-    ) -> "TadaAskRuntime":
+    def _build(cls, config: RecallRunConfig, rag: RAGRuntime) -> "TadaAskRuntime":
         from app.ingestion.parser import create_default_file_parser_factory
-        from app.rag import (
-            QueryExpander,
-            SQLiteFTSProvider,
-            TokenAwareTextSplitter,
-            embedding_provider_factory,
-            rerank_provider_factory,
-        )
-        from app.utils import embedding_tokenizer_factory
-        from app.rag.utils.fts_tokenizer import JiebaFTSTokenizer
         from app.services.indexing import (
             DocumentContentService,
             SourceItemLifecycle,
             SourceItemIndexingService,
         )
-        from app.rag.indexing import DocumentIndexer
-        from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
-        from app.rag.search import HybridSearch
 
-        async_session = resources.database.session_factory
-        vector_db = resources.vector_db
-        file_storage = resources.file_storage
-        embedding_tokenizer = embedding_tokenizer_factory(
-            embedding_mode=settings.embedding_backend,
-            model_name=settings.embedding_model_name,
-            cache_dir=settings.hf_hub_cache_dir,
-        )
-        text_splitter = TokenAwareTextSplitter(
-            tokenizer=embedding_tokenizer,
-            chunk_tokens=settings.chunk_size_tokens,
-            overlap_tokens=settings.chunk_overlap_tokens,
-            window_tokens=settings.chunk_window_tokens,
-            splitter_strategy="ast",
-        )
-        fts_provider = SQLiteFTSProvider(
-            tokenizer=JiebaFTSTokenizer(
-                cut_all=False,
-                use_hmm=True,
-                stop_words_file=None,
-                jieba_stop_words_path=None,
-                jieba_idf_path=None,
-            )
-        )
-        embedding = embedding_provider_factory(settings)
-        rerank = rerank_provider_factory(settings)
+        resources = rag.resources
+        sessions = resources.database.session_factory
         indexing_service = SourceItemIndexingService(
-            lifecycle=SourceItemLifecycle(session_factory=async_session),
+            lifecycle=SourceItemLifecycle(session_factory=sessions),
             contents=DocumentContentService(
-                session_factory=async_session,
-                file_storage=file_storage,
+                session_factory=sessions,
+                file_storage=resources.file_storage,
                 file_parser_factory=create_default_file_parser_factory(),
             ),
-            indexer=DocumentIndexer(
-                store=SQLiteIndexStore(session_factory=async_session),
-                vector_db=vector_db,
-                text_splitter=text_splitter,
-                embedding=embedding,
-                tokenize_for_index=fts_provider.tokenize_for_index,
-            ),
-        )
-        search_service = HybridSearch(
-            reader=SQLiteSearchReader(
-                session_factory=async_session, fts_provider=fts_provider
-            ),
-            vector_db=vector_db,
-            query_expander=QueryExpander(),
-            embedding=embedding,
-            rerank_provider=rerank,
+            indexer=rag.indexer,
         )
         if config.mode == BenchmarkSearchMode.FAST:
             model_calls = None
@@ -232,11 +176,11 @@ class TadaAskRuntime:
             workspace_dir=config.workspace_dir,
             mode=config.mode,
             search=config.search,
-            session_factory=async_session,
-            vector_db=vector_db,
-            file_storage=file_storage,
+            session_factory=sessions,
+            vector_db=resources.vector_db,
+            file_storage=resources.file_storage,
             indexing_service=indexing_service,
-            search_service=search_service,
+            search_service=rag.searcher,
             completer=completer,
             model_calls=model_calls,
         )
