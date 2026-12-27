@@ -1,23 +1,18 @@
 [benchmark]
-bundle_dir = "data/benchmarks/rag/bundles/v1"
-workspace_dir = "data/benchmarks/rag/workspaces/baseline-v1"
-# checkpoint、模型调用日志和汇总结果的输出目录。
-run_dir = "data/benchmarks/rag/runs/baseline-v1-fast"
-# 可选 fast、adaptive 或 full。
+# 默认使用基准数据包，其他包默认按目录名选择工作区
+# bundle_dir = "data/benchmarks/rag/bundles/v1"
+# workspace_dir = "data/benchmarks/rag/workspaces/baseline-v1"
+# 可选 fast、adaptive 或 full，默认每次另存成绩
+# 用 recall --resume <run-id> 续跑，确认可删除工作区时才用 recall --rebuild
 mode = "fast"
-# 旧清单或建库输入变化时优先换工作区，确认可删除原目录后才启用重建
-rebuild_workspace = false
-# 旧检查点或重建后请换新 run_dir，重建与续跑非空检查点不能同时启用
-# false 会清除该目录的检查点、模型调用日志和汇总
-resume = true
-# Adaptive/Full 的每分钟模型请求上限。
+# Adaptive/Full 的每分钟模型请求上限
 requests_per_minute = 20
 # 每个控制器实例的模型尝试次数上限，续跑时从零计数并追加日志
 max_model_calls_total = 100
-# 单次模型调用的最大尝试次数。
+# 单次模型调用的最大尝试次数
 max_attempts = 3
 retry_base_seconds = 2.0
-# 空列表执行全部可回答 case；填写 ID 后只执行指定 case。
+# 空列表执行全部可回答 case；填写 ID 后只执行指定 case
 case_ids = []
 
 # 实际切分参数参与索引指纹校验
@@ -27,16 +22,16 @@ chunk_size_tokens = 1000
 chunk_overlap_tokens = 150
 chunk_window_tokens = 200
 
-# HybridSearch 可选配置字段。
+# HybridSearch 可选配置字段
 [search]
-# 为计算 Recall@5，该值不能小于 5。
+# 为计算 Recall@5，该值不能小于 5
 top_k = 8
 rerank_enabled = true
 fts_k = 30
 vector_k = 20
 rerank_k = 12
 
-# Adaptive 和 Full 使用以下模型执行查询扩写。
+# Adaptive 和 Full 使用以下模型执行查询扩写
 [query_expansion]
 provider = "google"
 model = "gemini-3.6-flash"

@@ -1,10 +1,28 @@
 # TadaAsk 后端架构升级进度
 
-**P5 已在本地 `main` 完成，代码截至 `37daad51`。** 迁移前基线为 `56f488b2`，先用 `c88f08f5` 单独提交了 PLAN 和 PROGRESS。未推送。
+**Benchmark 单轮优化已在本地分支 `codex/benchmark-run-workflow` 完成。** 从 PR #25 合入后的 `main@06968ccb` 创建分支，先以 `bb4ba0b2` 单独提交 PLAN 和 PROGRESS。未推送。
 
 ## 下一会话从这里开始
 
-先读 [AGENTS.md](../../AGENTS.md) 和本地约定。P5 已完成，无需重复迁移。后续事项见 [PLAN](PLAN.md#保留的后续事项)，尚未选择下一阶段。若要继续评测，按 [工作区与断点续跑](../../backend/benchmarks/rag/README.md#工作区与断点续跑) 使用新目录。旧清单需要重建一次，旧检查点不能续跑。核对真实存储与模型需另行授权。
+先读 [AGENTS.md](../../AGENTS.md) 和本地约定。[Benchmark 单轮优化](PLAN.md#benchmark-单轮优化) 已实施，使用方式见 [README](../../backend/benchmarks/rag/README.md)。正式运行前请从本地 TOML 的 `[benchmark]` 移除 `run_dir`、`resume`、`rebuild_workspace`。P5 索引可继续使用，旧检查点缺实验指纹，保留旧成绩并用 `recall` 新开实验即可。后续事项见 [PLAN](PLAN.md#保留的后续事项)，尚未选择下一项。
+
+## Benchmark 单轮优化交付
+
+### 代码与使用方式
+
+- `0ec1e8ea` 新增 [smoke 命令](../../backend/benchmarks/rag/__main__.py)。校验内置数据包后在独立临时目录执行 Fast，和正式评测共用数据加载、适配器及运行器。退出时清理目录，终端报告不含临时路径和运行 ID。异常或未完成时退出码非零。
+- `234e1f82` [配置加载](../../backend/benchmarks/rag/runner/config.py) 接收命令行意图。普通运行校验并复用已有索引，按模式和 UTC 微秒时间独占创建新结果目录，运行前向标准错误输出 ID 和路径。[运行器](../../backend/benchmarks/rag/runner/recall.py) 在打开工作区前核对清单、文件和选题。显式重建限项目专用工作区，入口预检并在删除前再次核对路径和工作区标记。
+- 同一提交中，[适配器](../../backend/benchmarks/rag/runner/tadaask.py) 复用实际检索选项，按白名单提供建库、检索、重排及扩展参数。汇总写入参数和运行 ID。每条新成绩绑定完整可回答题集、有效查询、证据和参数的指纹。续跑只复用正式索引，检查全部记录的模式、索引 UID 和实验指纹后才允许补题或更新汇总。保留 P5 清单格式和评分口径。
+- `cfdf9d02` 更新 README 及 [示例 TOML](../../backend/benchmarks/rag/recall.example.toml)。未改本地 TOML、应用、数据库结构、Web 或前端。仅调整已有运行器测试的替身与旧配置输入，未新增持久测试。
+
+### 验证结果
+
+- 按 [验收命令](PLAN.md#验收与交接) 在 backend 格式化 6 个改动的 Python 文件，应用与测试、指定评测文件的 Ruff 检查均通过。`uv run --no-sync pytest -q -m "not live" benchmarks/tests tests/integration/test_rag_entrypoints.py` 通过 11 项。静态 validate、smoke 和 recall 的帮助输出及 Git 差异检查通过。
+- 临时演练在进程内调用真实 CLI，使用隔离 SQLite、FTS、文件存储和模拟模型、内存向量库。两次 Smoke 分别建库 8 篇、完成 9 题、跳过 1 题、扩展调用 0 次。未读正式 TOML，未创建扩展模型，退出后目录均清除。建集合报错时异常传出，模拟 partial 时返回非零。
+- 最小 Fast 配置连跑两次，共用索引 UID，结果 ID 不同，首轮文件保持原样。模拟目录名冲突未覆盖成绩。核对标准错误的 ID 和路径、JSON 与落盘汇总，Fast、Adaptive、Full 的扩展参数符合预期，未写入连接地址或凭据。块长 128 且重叠显式为 0 时记录 19，关闭重排时记录为空。
+- Full 两题预算 1 时仅完成一题，调整预算后按 ID 续跑仅补一题。缩小选题、改选新题、恢复全量及全部命中均通过。部分、全部、零题重叠三种情况下分别修改召回参数、有效查询、证据，九种组合均拒绝且未新增检索、嵌入或改写原结果。旧检查点、缺清单、重建后的旧 UID 均被拒绝。
+- 旧配置、错误 ID、互斥选项、无效或仅不可回答的重建选题、工作区根目录、非空无标记目录、结果或数据包重叠、外部重建和 Windows Junction 跳转均被拒绝。临时标记可识别。外部目录可普通建库及复用。仅在临时根目录执行重建，核对删除目标、新结果目录和历史成绩。Junction 演练因沙箱不允许创建链接，获准后在独立临时目录完成。
+- 未运行 Live、全量测试、真实模型、公开数据下载或既有工作区评测。模拟向量库仅验证同进程复用，未验证 Chroma 跨进程持久化、模型质量或性能。服务地址、同名模型权重和代码变化不参与续跑校验。
 
 ## P5 迁移与验收
 
@@ -24,7 +42,7 @@
 
 ### 离线对照与最终检查
 
-按 [离线对照](PLAN.md#离线对照) 在旧版、P5.2、P5.3、P5.4 分别新建工作区。内置 Smoke 8 篇共 22 个片段，10 题跳过 1 道不可回答题。按逻辑片段键比较，正文、切分位置、分词、元数据、向量和条目映射均通过。每版各模式 9 题的实际分支、候选数、命中顺序、正文、RRF 与重排分数、模型尝试和逐题指标均无差异。下表为均值，保留四位小数。
+按 `06968ccb` 版 PLAN 的离线对照步骤，在旧版、P5.2、P5.3、P5.4 分别新建工作区。内置 Smoke 8 篇共 22 个片段，10 题跳过 1 道不可回答题。按逻辑片段键比较，正文、切分位置、分词、元数据、向量和条目映射均通过。每版各模式 9 题的实际分支、候选数、命中顺序、正文、RRF 与重排分数、模型尝试和逐题指标均无差异。下表为均值，保留四位小数。
 
 | 模式 | 模型尝试 | Document Recall @1 / @3 / @5 | Evidence Recall @1 / @3 / @5 |
 | --- | ---: | --- | --- |
@@ -34,15 +52,15 @@
 
 - 同进程跨上下文复用没有重复嵌入文档。固定查询两路均有候选，重复查询的片段 ID 一致，Full 缓存命中没有新增调用。关闭重排时 `TadaAsk` 保持 Adaptive，无全文交集时转 Full。
 - 临时证据目录为沙箱临时目录下的 `tadaask-p5-cb600d31-4592-45b8-9a49-64ddbfb3e257`，未提交。包含 `openapi.json`、`compare.py`、`web.py`、`tx_final.py`、`reuse.py` 和各版结果。P5.3、P5.4 在此目录首次执行时 Windows 拒绝清单改名，留下临时标记。经授权在新目录重跑，成功结果在 `old`、`p52`、`p53retry`、`p54retry`。未绕开原子发布。
-- 按 [P5 验证命令](PLAN.md#p5-验证与交付) 执行。最终非 Live 两组分别 28、18 项通过，扣除重复的 3 项共 43 项。Smoke validate、改动文件 Ruff 格式化、应用与测试及指定评测文件 Ruff 检查通过。P5.1 和最终版在新进程排序后的 OpenAPI 均与旧版相同。两种导入顺序和 P4 独立读写通过，未加载 Web、服务层和评测。会话工厂组合写法、入口重复装配扫描均无匹配，Git 差异检查通过。
+- 按 `06968ccb` 版 PLAN 的 P5 验证命令执行。最终非 Live 两组分别 28、18 项通过，扣除重复的 3 项共 43 项。Smoke validate、改动文件 Ruff 格式化、应用与测试及指定评测文件 Ruff 检查通过。P5.1 和最终版在新进程排序后的 OpenAPI 均与旧版相同。两种导入顺序和 P4 独立读写通过，未加载 Web、服务层和评测。会话工厂组合写法、入口重复装配扫描均无匹配，Git 差异检查通过。
 - 未运行全量、Live 或前端测试，未调用真实模型或操作已有数据目录。内存向量库不能证明 Chroma 跨进程持久化、真实召回质量或性能。指纹不检查向量库内部完整性和同名模型权重变化。题目、标准答案、检索参数或查询扩展模型改变时仍须换结果目录。
 
-## P5 规划核对
+## P5 规划核对（历史基线 56f488b2）
 
 - PR #24 已合入 [Runtime](../../backend/app/rag/runtime.py) 与查询取消修复。[Web](../../backend/app/main.py) 和 [评测](../../backend/benchmarks/rag/runner/tadaask.py) 仍重复组装读写组件。P5 计划让 Web 借用已有资源，由 Runtime 统一创建分词器供切分和 Chat 计数共用，让评测使用自行打开的上下文。五组底层组件在 [deps.py](../../backend/app/api/deps.py) 有定义，仓库内未发现路由消费者。
 - 用户授权在两种评测方案间自行判断。本计划保留 [业务索引服务](../../backend/app/services/indexing/source_item_indexing.py)，复用解析、发布条件和完成计数。原件保存函数放在独立业务模块 `app/services/source_file.py`，评测移除对 `UploadFile` 的直接使用，建集合、保存原件移到写事务外。先验收装配迁移，再调整事务，便于定位差异。
 - [评测适配器](../../backend/benchmarks/rag/runner/tadaask.py)当前看到清单就直接复用，无清单才经来源服务查重。[运行器](../../backend/benchmarks/rag/runner/recall.py)全部命中检查点时跳过语料准备。P5.3 先用清单临时文件标记建库中，P5.4 对照建库输入指纹并用来源 UID 绑定检查点。旧清单需重建，旧成绩保留在原目录，新运行换结果目录。模型预算仍按控制器实例计数。
-- [Web 夹具](../../backend/tests/conftest.py)绕过正式启动，[评测运行器测试](../../backend/benchmarks/tests/test_rag_recall_runner.py)使用替身。新增测试覆盖 Web 正式启动和退出、评测建库检索和复用、失败不发布清单。新旧结果按[离线对照](PLAN.md#离线对照)单独验收。
+- [Web 夹具](../../backend/tests/conftest.py)绕过正式启动，[评测运行器测试](../../backend/benchmarks/tests/test_rag_recall_runner.py)使用替身。新增测试覆盖 Web 正式启动和退出、评测建库检索和复用、失败不发布清单。新旧结果按 `06968ccb` 版 PLAN 的离线对照步骤单独验收。
 - 本轮只核对源码、测试内容和合并记录，整理计划与进度。未运行应用、迁移、测试、模型或 API 生成。以下均为历史交付证据。
 
 ## 查询取消的独立修复
@@ -237,6 +255,7 @@ P3.5 评审收尾未涉及前端或 API 结构变更，未运行前端、全量�
 PLAN.md 记录设计与理由，PROGRESS.md 记录交付与证据。每项完成后更新分支、基线、实际行为、验证命令与结果、未覆盖项和下一步。设计变化同步记录原因。需要查原始细节时在仓库根目录执行以下命令。
 
 ```powershell
+git show 06968ccb:docs/development/PLAN.md
 git show 56f488b2:docs/development/PLAN.md
 git show f8ddaf83:docs/development/PLAN.md
 git show 4725dd04:docs/development/PLAN.md

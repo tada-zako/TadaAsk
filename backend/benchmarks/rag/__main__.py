@@ -80,6 +80,11 @@ def main() -> int:
         default=RESOURCE_ROOT / "configs" / "smoke.json",
     )
 
+    commands.add_parser(
+        "smoke",
+        help="Run Fast retrieval on the built-in bundle in a temporary workspace.",
+    )
+
     # ----- 召回率测试命令 -----
     recall_parser = commands.add_parser(
         "recall", help="Run the in-process retrieval recall benchmark."
@@ -90,7 +95,20 @@ def main() -> int:
         default=PACKAGE_ROOT / "recall.toml",
     )
 
+    action = recall_parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--resume",
+        metavar="RUN_ID",
+        help="Continue a compatible run by directory name.",
+    )
+    action.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Rebuild the benchmark workspace and start a new run.",
+    )
+
     args = parser.parse_args()
+    exit_code = 0
     if args.command == "download":
         result: object = {"downloads": download_sources(args.sources, args.output_dir)}
     elif args.command == "build":
@@ -108,15 +126,22 @@ def main() -> int:
     else:
         import sys
         from loguru import logger
-        from .runner.recall import run_recall
+        from .runner.recall import run_recall, run_smoke
 
         # 仅命令行入口调整日志，嵌入式执行沿用调用方配置
         logger.remove()
         logger.add(sys.stderr, level="WARNING")
 
-        result = asyncio.run(run_recall(args.config))
+        if args.command == "smoke":
+            result = asyncio.run(run_smoke(RESOURCE_ROOT))
+            if result["status"] != "completed":
+                exit_code = 1
+        else:
+            result = asyncio.run(
+                run_recall(args.config, resume_id=args.resume, rebuild=args.rebuild)
+            )
     print(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

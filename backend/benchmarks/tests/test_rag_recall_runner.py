@@ -26,6 +26,12 @@ from benchmarks.rag.runner.tadaask import RetrievalLimitReached
 
 class FakeRuntime:
     index_uid = "test-index"
+    parameters = {
+        "index": {},
+        "search": {"mode": "fast"},
+        "rerank": None,
+        "query_expansion": None,
+    }
     model_call_attempts = 0
 
     def __init__(self, limit: int | None = None) -> None:
@@ -210,9 +216,6 @@ def test_adaptive_preflight_rejects_missing_api_key(tmp_path: Path) -> None:
     config_path = tmp_path / "recall.toml"
     config_path.write_text(
         """[benchmark]
-bundle_dir = "missing-bundle"
-workspace_dir = "workspace"
-run_dir = "run"
 mode = "adaptive"
 
 [search]
