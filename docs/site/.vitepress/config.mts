@@ -18,7 +18,13 @@ function navigation(zh: boolean): DefaultTheme.Config {
     link: prefix + "widget",
   };
   return {
-    nav: [start, widget],
+    nav: [
+      {
+        text: zh ? "指南" : "Guide",
+        link: start.link,
+        activeMatch: "^" + prefix,
+      },
+    ],
     sidebar: {
       [prefix]: [{ text: zh ? "使用指南" : "Guides", items: [start, widget] }],
     },

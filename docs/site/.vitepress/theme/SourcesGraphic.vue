@@ -21,17 +21,25 @@ defineProps<{ zh: boolean }>();
       >
         <circle cx="2" cy="2" r="1" fill="var(--line)" />
       </pattern>
+      <path
+        id="source-line"
+        d="M142 38H174Q187 38 187 52V60Q187 74 202 74H235"
+        pathLength="100"
+      />
+      <g id="source-lines">
+        <use href="#source-line" />
+        <use href="#source-line" transform="translate(0 148) scale(1 -1)" />
+      </g>
     </defs>
     <rect width="360" height="148" fill="url(#fish-dots)" />
-    <g
-      fill="none"
-      stroke="var(--mid)"
-      stroke-width="1.2"
-      stroke-dasharray="3 4"
-    >
-      <path
-        d="M142 38H174Q187 38 187 52V60Q187 74 202 74H252M141 110H174Q187 110 187 96V87Q187 74 202 74"
+    <g fill="none">
+      <use
+        href="#source-lines"
+        stroke="var(--mid)"
+        stroke-width="1.2"
+        stroke-dasharray="2.5 3.5"
       />
+      <use class="flow" href="#source-lines" />
     </g>
     <g fill="var(--bg)" stroke="var(--line)">
       <rect x="12" y="16" width="130" height="44" rx="9" />
@@ -77,3 +85,25 @@ defineProps<{ zh: boolean }>();
     </g>
   </svg>
 </template>
+
+<style scoped>
+@media (prefers-reduced-motion: no-preference) {
+  .flow {
+    stroke: white;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-dasharray: 16 120;
+    filter: drop-shadow(0 0 1.5px var(--active));
+    animation: flow 4s ease-in-out infinite;
+  }
+  @keyframes flow {
+    0% {
+      stroke-dashoffset: 17;
+    }
+    54%,
+    100% {
+      stroke-dashoffset: -101;
+    }
+  }
+}
+</style>

@@ -58,25 +58,27 @@ const custom = ref(false);
       </div>
       <figure class="picture">
         <div class="shot">
-          <img
-            v-if="!custom"
-            :src="defaultImage"
-            :alt="
-              zh
-                ? '默认深色问答面板嵌在 Arcfield Docs 文档站右下角'
-                : 'Default dark widget on the Arcfield Docs site'
-            "
-            fetchpriority="high"
-          />
-          <img
-            v-else
-            :src="customImage"
-            :alt="
-              zh
-                ? 'Northwind Notes 上自定义的浅色问答面板与引用'
-                : 'Custom light widget showing citations on Northwind Notes'
-            "
-          />
+          <div class="shot-window" :class="{ custom }">
+            <img
+              v-if="!custom"
+              :src="defaultImage"
+              :alt="
+                zh
+                  ? '默认深色问答面板嵌在 Arcfield Docs 文档站右下角'
+                  : 'Default dark widget on the Arcfield Docs site'
+              "
+              fetchpriority="high"
+            />
+            <img
+              v-else
+              :src="customImage"
+              :alt="
+                zh
+                  ? 'Northwind Notes 上自定义的浅色问答面板与引用'
+                  : 'Custom light widget showing citations on Northwind Notes'
+              "
+            />
+          </div>
         </div>
         <figcaption>
           <div

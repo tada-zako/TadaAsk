@@ -153,12 +153,15 @@ h1 {
     0 22px 48px -17px #0004,
     0 3px 6px #0001;
 }
+.shot-window {
+  overflow: hidden;
+  border-radius: var(--radius);
+}
 .shot img {
   width: 100%;
   height: auto;
   aspect-ratio: 2562/1265;
   object-fit: contain;
-  border-radius: var(--radius);
   display: block;
 }
 figcaption {
@@ -263,6 +266,7 @@ pre {
 }
 .paper {
   background: var(--bg);
+  overflow: hidden;
   isolation: isolate;
   position: relative;
   border-radius: var(--radius);
@@ -306,11 +310,33 @@ mark {
 .flag {
   position: absolute;
   right: 22px;
-  top: -1px;
+  top: -8px;
   width: 19px;
-  height: 32px;
+  height: 39px;
   background: var(--tint);
-  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 78%, 0 100%);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% calc(100% - 7px), 0 100%);
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .shot img {
+    transform-origin: bottom right;
+    transition: transform 560ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .shot:hover img {
+    transform: scale(1.36);
+  }
+  /* 浅色面板几乎占满画幅，向左偏移缩放原点以保留左下角按钮 */
+  .shot-window.custom img {
+    transform-origin: 24% 38%;
+  }
+  .shot:hover .custom img {
+    transform: scale(1.05);
+  }
+  .flag {
+    transition: transform 280ms ease-out;
+  }
+  .paper:hover .flag {
+    transform: translateY(7px);
+  }
 }
 .how {
   border-top: 1px solid var(--line);
