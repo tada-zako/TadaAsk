@@ -1,188 +1,193 @@
-# TadaAsk 后端架构升级计划
+# TadaAsk 上线与分发计划
 
-**本轮只做 [Benchmark 单轮优化](#benchmark-单轮优化)。** P1 至 P5 已合入 `main@06968ccb`，无需重复迁移。执行前先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [PROGRESS.md 的交接](PROGRESS.md#下一会话从这里开始)。
+**L1 和 L2 现在并行。L1 完成即可独立公开文档站。** 真实问答等 TadaAsk 服务部署、资料建库和费用控制就绪后，在 L4 接入。两条线都完成后，再一起讨论 L3–L5 的实施细节。
 
-| 阶段 | 已交付的能力 | 合并记录 |
+## 本轮分工与交接
+
+| 执行会话 | 负责范围 | 独立交付 |
 | --- | --- | --- |
-| P1 配置与资源 | [open_resources](../../backend/app/resources.py) 统一管理数据库、文件和向量存储 | `2e1f5dff` |
-| P2 混合检索 | [HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测共用 | `d28beb24` |
-| P3 索引构建 | [DocumentIndexer](../../backend/app/rag/indexing/indexer.py) 接收解析文档和目标，输出阶段与批次进度 | `ff08291c` |
-| P3.5 业务事务 | [正文准备](../../backend/app/services/indexing/content.py)、[领取与状态转换](../../backend/app/services/indexing/lifecycle.py)、[索引编排](../../backend/app/services/indexing/source_item_indexing.py) 分离 | `ff08291c` |
-| P3.6 缺陷修复 | [任务管理器](../../backend/app/services/jobs/rag_job_manager.py)按条目分配任务，独立关闭慢订阅。手动删除与网页清理共用[删除服务](../../backend/app/services/sources/deletion.py) | `d960de72`、`f8ddaf83` |
-| P4 与查询取消修复 | [RAGRuntime](../../backend/app/rag/runtime.py) 已通过独立读写和资源归属验收。[混合检索](../../backend/app/rag/search/hybrid.py)在取消或全文召回失败时等待在途向量查询退出 | `56f488b2`（PR #24） |
-| P5 入口迁移 | [Web](../../backend/app/main.py) 与[评测](../../backend/benchmarks/rag/runner/tadaask.py)共用 Runtime，评测建库与续跑校验已交付 | `06968ccb`（PR #25） |
+| [L1 文档站](#l1) | `docs/site/`、文档站专用 Pages 工作流、双语 README 的站点入口和相关文档示例 | 能宣传产品的首页、便于阅读和索引的指南、完整网址清单、公开站点及访问验证 |
+| [L2 费用与访问控制](#l2) | `backend/` 的访客请求与模型调用、账本、配置，`frontend/` 的 Widget 提示及相关契约 | 用模拟模型和隔离数据验证限额、时段、取消与重启。无需真实站点、域名或付费调用 |
 
-## 关键决策及理由
+- 先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [PROGRESS.md](PROGRESS.md)，再跳到自己负责的章节。两条线各自构建、验证、交接。L1 不依赖 L2 的 API、构建产物或合并进度。L2 用本地测试来源验证，无需修改站点。
+- 计划会话维护阶段边界和后续决策。执行会话记录本线的结果、证据及未验证项。并行编辑进度文件前先重读，只改本线记录。若使用独立工作树，确认拿到的是本版上线计划。先完成的一方直接交付，无需接手另一条线。
+- 站点首发与后端上线分开授权。按仓库约定在已有明确授权范围内提交、推送、发布和操作生产资源。本轮只规划。新增测试用例或文件前，先说明建议覆盖的行为和理由，等确认再添加。默认使用已有相关测试，不调用真实 Provider，不启用 Live 或付费服务。
 
-目标是在独立 Python 进程打开指定工作区，索引已解析文档、按指定范围检索并释放资源。Web、Benchmark 和未来工具共用核心算法。保留模块化单体、SQLite、Chroma 和现有 ORM。暂不引入 Agent、MCP、插件系统、微服务或独立发行包。
+<a id="l1"></a>
 
-依赖方向保持为入口组装资源，上层服务调用 `app/rag/`。核心算法可依赖显式传入的存储和模型，不反向导入 API、聊天、任务管理或评测。查询扩展影响召回，放在 RAG。多轮改写依赖会话，留在 Chat。
+## L1 产品首页、使用文档与独立发布
 
-- **资源归入口管理。** 每个工作区显式传入配置和依赖。借用方不关闭外部资源。Web 停止时先等待后台 Job 退出，再关闭向量库和数据库。
-- **RAG 负责索引与检索。** [检索模型](../../backend/app/rag/search/models.py)区分授权范围、执行参数与结果。上层[筛选来源](../../backend/app/crud/rag_search.py)，保留管理员与访客的权限差异。空范围短路，[SQLiteSearchReader](../../backend/app/rag/storage/sqlite_search.py) 按范围映射候选，回读详情时复核 `COMPLETED`。保留 RRF 排名、权重、实际执行模式与按次隔离的调试信息。
-- **业务层控制发布。** 本地上传仅存原件，首次索引按需解析，网页抓取直接保存正文。缺失和空正文含义不同。重建时先按旧映射清向量再清片段，空文档也清旧。写入先提交 SQL 映射再写向量，失败可按映射清理。恢复复用正文并重建索引。业务层负责暂停检查点、进度、终态提交与 SSE，Chat 负责会话改写和引用快照。
-- **评测按文档验收。** 评测负责准备语料与清单，业务索引服务负责解析和发布。`SYNC_COMPLETE` 仅表示流程结束，完成数须等于预期且失败、暂停、跳过都为零才写 `index.json`。保留清单复用、文档映射、模型预算、断点续跑和计分口径。
+**首页回答“为什么用 TadaAsk”，正文回答“怎么把它用起来”。** 首发就是一个可以对外分享的完整站点。访客能看懂产品、核对示例、开始自托管或前往 GitHub。
 
-## 异步会话与事务规范
+**L1 可以教读者如何接入 Widget，本站接入留到 L4。** 文档里的嵌入代码仅作为示例展示。本站不挂载组件或模拟对话，不加载组件脚本，不配置服务地址与 UID，也不放待启用的聊天按钮或空白试用页。构建和发布无需启动 TadaAsk、建库或购买服务器。
 
-**自行创建写会话时，外层管理会话，内层管理事务。** 适用于 API、Service、RAG 存储和评测。沿用 [get_db](../../backend/app/api/deps.py) 和 [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 的写法，等价的两层嵌套也可以。
+### L1.1 先做首页与一篇代表性指南
 
-```python
-async with self.session_factory() as session, session.begin():
-    ...  # 短事务内执行数据库写入
-```
+建议从首页和 Widget 指南开始，先做出一条可点击的阅读路径，再扩展其余页面。下面约定信息和行为，页面布局与美术方向由 L1 执行会话结合实际预览确定。
 
-- 避免 `async with self.session_factory.begin() as session`，包括 `factory.begin()` 等别名。[锁定版本](../../backend/uv.lock) SQLAlchemy 2.0.49 的 [`_AsyncSessionContextManager.__aexit__`](https://github.com/sqlalchemy/sqlalchemy/blob/rel_2_0_49/lib/sqlalchemy/ext/asyncio/session.py#L1784-L1804) 依次等待事务和会话退出。若前者在提交或回滚时抛错，后者会被跳过。分开管理可确保外层仍执行退出。不能据此断言每次都泄漏连接。
-- 只读用 `async with factory() as session`。借用调用方的会话时保留原事务归属。已有 `session.begin()` 和 `engine.begin()` 不在禁用范围内。等待 worker、解析、嵌入和外部存储操作均放在业务事务外。
-- 后端交付前在仓库根目录运行 `rg -n '\.begin\(\) as session\b' backend/app backend/benchmarks backend/tests`，逐项检查是否为会话工厂。改动会话边界时，用隔离数据库验证正常、事务体出错和提交失败三条路径，检查会话退出、连接归还、异常传播与下一阶段副作用。P3.5 的历史验证见[评审收尾结果](PROGRESS.md#p35-评审收尾结果)。
+1. **首屏说明用途。** 面向已有文档、帮助中心或项目网站的维护者。主标题可从「让访客直接问你的文档」开始。用一句话讲清自托管、把网页和文件接入问答、回答附原文引用。主入口「快速开始」直达安装指南，次入口「查看 GitHub」直达[项目仓库](https://github.com/tada-zako/TadaAsk)。
+2. **用一个问题展示引用的价值。** 在首页放一组标明「示例」的静态问答。建议用「怎样把问答按钮放在左下角？」引出 `launcher-position="bottom-left"`，让读者点击「Widget 指南 · 按钮位置」跳到对应语言的原文小节，亲自核对答案。这里用普通文本和链接即可。
+3. **让读者看见产品。** 用少量真实界面和短文案展示「添加网页或文件 → 在自己的站点嵌入问答 → 访客查阅出处」。可从[来源管理截图](../../assets/admin-console/index-02-source-panel.png)、[默认组件](../../assets/visitor-widget/index-01-widget.png)和[自定义主题](../../assets/visitor-widget/index-02-widget-custom-theme.png)选材。使用前核对版本、内容和隐私，截图里的示例回答不能当成功能承诺。给每个步骤链接到可操作的指南。
+4. **让分享出去的链接也能说明产品。** 准备中英文页面标题、摘要、站点图标和社交分享预览图。首页链接和预览图在项目子路径下可直接访问。宣传聚焦已经实现的能力，不承诺未验证的准确率、吞吐量或零成本。
 
-## 已交付的 Runtime 契约
+**UI 决策放在 L1 执行会话。** 先用真实文案、截图和一篇含长代码块的正文，预览桌面和手机效果。再讨论品牌色、字体、图形或插画、动效、信息密度及首页到文档页的过渡。首页优先展示产品，正文优先保证长文可读、代码可复制、导航稳定。视觉方案要让两者看起来属于同一个项目。
 
-从 `app.rag.runtime` 导入 [RAGRuntime](../../backend/app/rag/runtime.py)。保留子模块入口，避免 `app.resources` 与 `app.rag` 包初始化时循环导入。公开字段为 `resources`、`indexer`、`searcher` 和 `embedding_tokenizer`。Web 的 TokenCounter 与切分器共用分词器。启动时同步加载模型和分词器，读写共享同一工作区、嵌入实例和全文分词配置。
+### L1.2 独立构建静态站
 
-- `async with RAGRuntime.open(settings=..., migrate=...) as runtime` 自行打开可写工作区。迁移开关只控制 Alembic，两种取值都会初始化 FTS。正常退出或装配失败时由 [open_resources](../../backend/app/resources.py) 先关闭向量库，再关闭数据库。
-- `RAGRuntime.from_resources(settings=..., resources=...)` 同步借用已初始化的资源，外层负责关闭。Runtime 不接管调用方创建的任务。
-- 首次建源时由调用方创建集合，后续使用原集合。索引目标须已提交、由调用方独占且暂不可检索。条目和集合来自同一工作区的同一来源。正常消费完索引进度后才可按身份、版本和状态发布。提前退出应关闭异步生成器，取消或异常时不发布。
-- 取消检索后仍须等待任务退出再释放资源。并行查询取消排队任务，用 [wait_for_storage](../../backend/app/utils/async_tasks.py) 等待已启动的向量操作，按来源顺序收集结果。等待耗时取决于底层存储。
+- 建议在 `docs/site/` 独立使用 VitePress 与 Vue，沿用 [.node-version](../../.node-version) 的 Node 24 和 [前端](../../frontend/package.json) 的 pnpm 11.13.1。保留本站 `package.json` 和 `pnpm-lock.yaml`，不修改产品前端的依赖、构建或 Docker 配置。`dev`、`build`、`preview` 分别执行对应 VitePress 命令。
+- 在 `docs/site/.vitepress/config.mts` 设 `srcDir: 'src'`。只发布 `docs/site/.vitepress/dist/`，只挑选公开文章和素材。维护者说明放 `docs/site/README.md`，写清构建、清单生成、发布和回退。缓存与产物不入库。不能把整个 `docs/`、归档、开发计划、运行数据或环境文件打包。
+- 建议英文根站和 `zh/` 中文分区使用相同文章路径。首页可单独设计，正文保留侧栏、标题锚点、语言切换和移动端导航。当前远端为 `tada-zako/TadaAsk`，项目站候选地址 `https://tada-zako.github.io/TadaAsk/`，发布前核对仓库 Pages 设置。统一配置站点 URL 和 `base=/TadaAsk/`，保留 `.html` 深链。站内资源按生成器规则处理前缀，分享图用完整公开地址。更换域名或子路径后重建并重新核对链接。
 
-[独立验收](PROGRESS.md#p4-独立运行与验收)和[查询取消修复](PROGRESS.md#查询取消的独立修复)已有交付记录。原实施步骤可用 `git show 56f488b2:docs/development/PLAN.md` 查阅。
+参考 [Pages 项目站地址](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages)、[VitePress 部署](https://vitepress.dev/guide/deploy)、[路由](https://vitepress.dev/guide/routing)与[多语言](https://vitepress.dev/guide/i18n)。实施时按锁定版本核对配置。
 
-[P5 迁移与验收](PROGRESS.md#p5-迁移与验收)已完成。Web 借用工作区，评测自行打开。评测在事务外建集合和保存原件，完整索引后原子发布清单。复用时校验索引指纹和 SQLite 来源，续跑还要核对来源 UID。历史计划见 `git show 06968ccb:docs/development/PLAN.md`。
+### L1.3 写出可直接引用的使用与部署指南
 
-## Benchmark 单轮优化
+从 [README](../../README.md)、[中文 README](../../README.zh.md)、[Widget 定制](../visitor-widget-customization.zh.md)、[Compose](../../compose.yaml)和[后端配置样例](../../backend/.env.example)整理。以当前已发布或明确标注版本的功能为准，不提前写入 L2 尚在开发的配置或本站未来的服务时段。
 
-**一个阶段交付。** 日常开发用内置 Smoke 快速试跑。正式评测默认复用索引、另存成绩，只有显式指定才续跑或重建。汇总保留生效参数，防止串用不同条件下的成绩。以下路径相对 `backend/`。
-
-只调整 Benchmark 命令入口、配置解析、运行器、使用说明与必要的既有测试。保持下载、构建、静态校验、评分和预算口径不变。不引入实验管理工具，不改 `app/`、数据库、Web 或前端。
-
-### 一条命令试跑
-
-在 [CLI](../../backend/benchmarks/rag/__main__.py) 增加无参数子命令 `smoke`。依赖安装后从 `backend/` 执行 `uv run --group benchmark python -m benchmarks.rag smoke`。它不读取 `recall.toml`，不下载公开数据集，不调用查询扩展模型。仍使用 [Runtime](../../backend/app/rag/runtime.py) 的本地模型配置，首次运行可能联网获取分词器、嵌入和重排模型。在 [README](../../backend/benchmarks/rag/README.md) 将这条命令与无需模型的 `validate` 分开介绍。
-
-在 [recall.py](../../backend/benchmarks/rag/runner/recall.py) 将读取数据包、打开适配器和运行 `RecallRunner` 的逻辑抽成接受 `RecallRunConfig` 的内部异步函数，`run_recall` 和 Smoke 共用。沿用 CLI 的 JSON 输出与标准错误日志，不写临时 TOML。
-
-```python
-# 放在由 CLI 通过 asyncio.run 调用的异步函数内，与 validate 共用内置路径
-bundle = RESOURCE_ROOT / "smoke"
-audit_bundle(bundle, RESOURCE_ROOT / "configs" / "smoke.json")
-with TemporaryDirectory(prefix="tadaask-smoke-") as directory:
-    root = Path(directory)
-    config = RecallRunConfig(
-        bundle_dir=bundle, workspace_dir=root / "workspace", run_dir=root / "run",
-        mode=BenchmarkSearchMode.FAST, resume=False, rebuild_workspace=False,
-    )
-    summary = await _run_config(config)
-# 成功返回前已退出 Runtime，临时路径不出现在终端报告
-```
-
-- 每次重新建库、执行全部可回答题目。只清理本次临时目录，不触碰已有工作区和成绩。终端保留状态、题数、指标和模型尝试数，去掉 `run_id`、`workspace_dir`、`results_path`、`summary_path`。需要持久化时沿用 `recall`。
-- 校验、建库、检索异常沿用命令失败路径，未完成时返回非零退出码。内置数据当前应建库 8 篇，完成 9 题、跳过 1 题，扩展调用为 0。数量用于验收，代码从数据包获得。试跑验证流程，不设模型分数门槛，也不表示全文和向量两路都正常。
-
-### 正式评测的启动方式与目录
-
-**命令决定这次做什么，TOML 保存实验参数。** 在 [CLI](../../backend/benchmarks/rag/__main__.py) 给 `recall` 增加 argparse 互斥组，保留 `--config`。以 `backend/` 为工作目录，下表省略 `uv run --group benchmark python -m benchmarks.rag`。
-
-| 命令 | 工作区 | 结果目录 |
+| 两种语言共用的相对路径 | 要讲清的操作与边界 | 将来应能从该页回答的问题 |
 | --- | --- | --- |
-| `recall` | 首次建库，已有索引按 P5 校验后复用，不兼容就提示 | 新建，执行所有选中的可回答题，保留历史结果 |
-| `recall --resume <run-id>` | 校验并复用已有索引，不重建，找不到或不匹配就停止 | 仅使用指定的已有目录，校验后只补待答题 |
-| `recall --rebuild` | 明确重建当前评测工作区 | 新建，原成绩仍可查看，旧索引 UID 对应的任务不能继续 |
+| `guide/quick-start.md` | 准备两份环境文件、更换凭据、Compose 启动、首次模型下载、本地访问与数据卷 | 默认访问哪个地址，数据在哪里？ |
+| `guide/sources.md` | 创建项目、添加文件或网页列表、同步、索引完成、关联和公开 | 网页抓取成功后为什么访客还搜不到？ |
+| `guide/visitor.md` | 配置 Provider、访客默认模型、RAG、搜索模式与输出长度 | 访客能自己指定模型吗？ |
+| `guide/widget.md` | 在读者自己的网站配置 Origin、生成嵌入代码、调整属性和主题 | 怎样把按钮移到左下角？ |
+| `guide/operations.md` | 单 worker、HTTPS 反代、SSE、备份恢复与排错 | 为什么反向代理后回答会一次性出现？ |
 
-**配置与兼容。** 在 [配置加载](../../backend/benchmarks/rag/runner/config.py) 集中解析目录。示例的 `[benchmark]` 最小只需 `mode = "fast"`。保留正式评测的 TOML 入口、既有模型校验和相对 `backend/` 解析路径的规则。`smoke` 无需配置文件。
+- 每小节围绕一个具体任务，先给结论和适用条件，再给步骤、预期结果和常见错误。保留配置项的准确拼写，标题和正文写明对象，片段被独立检索后也能读懂。关键信息要在静态 HTML 中，不能只在图片、脚本或交互里出现。首页宣传文案不入抓取清单。
+- Widget 示例与[控制台生成代码](../../frontend/src/console/services/widget-deployment.ts)一致。在围栏代码块中用示例域名和占位 UID 展示 `<script type="module">` 与 `<tada-ask-widget>` 的完整写法。区分站点 Origin、服务 API 与脚本 URL。现有双语 README 和两份定制文档的脚本示例缺 `type="module"`，整理时一并对齐并保留现有链接。
 
-- `bundle_dir` 默认 `data/benchmarks/rag/bundles/v1`，对应工作区沿用原示例 `data/benchmarks/rag/workspaces/baseline-v1`，可直接复用现有索引。保留 `workspace_dir` 作为可选覆盖，适合并存不同切分实验。显式选择其他数据包时，用 `workspaces/<数据包目录名>` 作为默认位置。同名包可显式指定不同工作区，指纹不符时不得自动覆盖。
-- 结果统一放在 `data/benchmarks/rag/runs/<run-id>`。新运行用模式和 UTC 时间生成可读 ID，带微秒，正式入口在配置校验通过后、打开适配器前用 `mkdir(parents=True, exist_ok=False)` 独占创建新结果目录，冲突就报错，禁止落入旧目录。ID 就是目录名。正式运行开始前将 ID 和结果目录输出到 stderr，便于中断后找到它。最终汇总也包含 `run_id`（取 `config.run_dir.name`），stdout 仍为 JSON。无需“最近一次”指针、注册表或扫描目录。
-- `--resume` 只接受单个目录名。拒绝空值、路径和越界引用，解析后必须是 runs 的直接子目录，且存在非空 `recall.jsonl`。没有完成记录时直接重新 `recall`。续跑沿用当前指定的 TOML，不从结果恢复凭据。无需手工指定 `run_dir`。
-- 从 [示例](../../backend/benchmarks/rag/recall.example.toml) 移除 `run_dir`、`rebuild_workspace` 和 `resume`。旧 TOML 含这些键时，一次列出需移除的键及替代命令，停止且不改任何目录。不要静默忽略旧的续跑意图，避免意外重跑消耗模型预算。README 给出迁移示例，不改用户本地 TOML。
+### L1.4 交付可抓取的网页与清单
 
-**沿用现有内部配置。** 在 `run_recall` 和 `load_recall_config` 原路径参数后增加可选关键字 `resume_id=None, rebuild=False`，由同一个加载入口将 CLI 意图转换为 [RecallRunConfig](../../backend/benchmarks/rag/runner/schemas.py)。保留具体路径和现有两个内部字段，避免将 CLI 逻辑传到检索层。移除 [run_recall](../../backend/benchmarks/rag/runner/recall.py) 中启动前逐个 unlink 结果文件的代码。
+[现有爬虫](../../backend/app/ingestion/crawler/crawler.py)只实现了 `url_list`，抓取 HTML 时不会执行页面脚本。L1 的交付边界是公开 URL 和可提取的正文。实际同步、索引和问答验证留给 L4。
 
-```python
-# 只从本次命令派生动作，拒绝程序化调用同时传两项
-if rebuild and resume_id is not None:
-    raise ValueError("Choose either --rebuild or --resume")
-resume = resume_id is not None
-run_id = resume_id if resume else new_run_id(mode)
-run_dir = runs_root / run_id
-# 配置对象显式传 resume=resume, rebuild_workspace=rebuild
+维护一份按上述五篇指南排列的相对路径清单，供侧栏和抓取地址共用。由构建时的小脚本或站点构建钩子输出逐行绝对 URL，单独放在构建目录旁供管理员复制，禁止触发后台同步。首版预计 2 种语言共 10 个 URL。只收录真实发布的内容页，不扫描整个仓库或生成目录。
+
+```text
+site = 解析公开站点 URL，校验 HTTPS、无凭据、无查询和片段，路径以 / 结尾
+for locale in ["", "zh/"]:
+    for slug in 已选中的指南名:
+        relative = locale + "guide/" + slug + ".html"
+        url = new URL(relative, site)                 # relative 不能以 / 起头
+        要求同源、在 site 的路径下、对应产物存在且未重复
+        追加 url.href 到清单
+检查数量与导航一致，任一项失败则终止本次构建，不输出残缺的清单
 ```
 
-- 在正式入口先验证参数、数据包清单及路径，确保语料、工作区与结果目录互不嵌套。`--rebuild` 进入适配器前复用现有选题逻辑，无效题号或未选中可回答题时提前报错，避免先删索引。`--resume` 在打开 Runtime 前要求正式清单存在，这里的复用指不建库，初始化数据库与 FTS 仍需要可写目录。运行器始终调用 `reuse_corpus`，不得因本次所选题目与历史记录无交集而走新建路径。
-- [适配器](../../backend/benchmarks/rag/runner/tadaask.py) 保留唯一的工作区重建位置。两个内部开关同时为真时直接拒绝。仅允许显式 `--rebuild` 删除解析后严格位于本项目 `data/benchmarks/rag/workspaces/` 下的专用子目录。禁止根目录、链接跳转、与数据包或结果目录重叠的目标。非空目标需有 `index.json` 或 `index.json.tmp` 作为工作区标记，无法确认时提示改用新工作区。普通运行和续跑均不可删库。自定义外部工作区仍可正常构建与复用。
-- 将旧报错中的 `rebuild_workspace=true`、`resume=false` 和手工切换 `run_dir` 提示更新为对应命令。原有运行预算仍按本次控制器实例计算。
+用构建出的 HTML 选正文容器。[现有解析器](../../backend/app/ingestion/crawler/html_parser.py)取第一个命中的元素，仅从其**直接子元素**识别标题，未命中会回落到整个 `body`。优先检查包含 `h1/h2` 和段落的内层节点，可从 `.vp-doc > div` 开始核对，必要时调整主题或选择器。记录经验证的 `content_selectors`、`exclude_selectors`，排除复制按钮、标题装饰和导航。检查中英文标题、正文与代码块均保留，不能只看浏览器渲染。
 
-### 正式成绩与续跑
+### L1.5 验收后直接发布到 GitHub Pages
 
-P5 已校验语料和建库参数，检查点也绑定了索引 UID。但同一索引允许调整召回参数。当前运行器按模式和题目 ID 查找成绩，即使改了 `top_k` 或标准证据，也可能跳过检索。因此复用一份生效参数同时服务于汇总与续跑校验，**不改 P5 的索引指纹和 `index.json`**。
-
-**参数从执行位置取。** 在[适配器](../../backend/benchmarks/rag/runner/tadaask.py)中使用现有 `index_options`，保留 `Settings` 解析后的切分量与嵌入信息。将 `retrieve` 里创建的 [HybridSearchOptions](../../backend/app/rag/search/models.py) 改为每次装配构造一次，只读复用。用同一实例的 `model_dump(mode="json")` 取得检索默认值和覆盖值。在 `open` 中将实际生效的重排后端和模型名传给 `_build`，不要并入 `index_options`，否则会使旧索引失效。由适配器向运行器提供一个仅含下列字段的 `parameters` 字典。
-
-| 字段 | 内容 |
-| --- | --- |
-| `index` | 现有 `index_options`，含版本、策略、切分参数、嵌入后端与模型 |
-| `search` | 实际传给检索器的选项，含请求模式、候选数、重排开关及阈值 |
-| `rerank` | 启用时取 Settings 中的重排后端、模型名，关闭时为 `None` |
-| `query_expansion` | Adaptive 和 Full 使用的提供方与模型名，Fast 为 `None` |
-
-将 `parameters` 写入 `recall-summary.json` 和返回结果。保留原字段与 [Recall@1、3、5 口径](../../backend/benchmarks/rag/runner/results.py)。只采集表中字段，不序列化整个 Settings、TOML、密钥或服务地址。报告记录请求配置，不声称识别了实际分支、远端同名模型的版本或代码变化。此类变化仍需独立结果目录。
-
-**同一次运行只用一套实验条件。** 在 [RetrievalRecord](../../backend/benchmarks/rag/runner/schemas.py) 增加 `evaluation_fingerprint: str | None = None`，允许解析旧 JSONL。按生效参数和完整可回答题集计算一次 [stable_hash](../../backend/app/utils/cache_keys.py)，每条新成绩携带同一值，无需额外的运行清单。使用有效查询和计分证据，按题目 ID 排序。选择不同子集时仍能续跑，即使这次全选了新题，也不会把不同参数下的结果追加到同一目录。
-
-```python
-# RecallRunner.run 内，先用原逻辑选出 target_cases
-records = load_checkpoints(self.results_path, resume=self.config.resume)
-# 完整可回答题集决定兼容性，case_ids 仅控制执行和汇总范围
-fingerprint = stable_hash({
-    "parameters": self.runtime.parameters,
-    "cases": [
-        [case.id, case.expected_standalone_query or case.question,
-         [e.model_dump(mode="json") for e in case.gold_evidence]]
-        for case in sorted(self.cases, key=lambda c: c.id)
-        if case.question_type != QuestionType.UNANSWERABLE
-    ],
-})
-if self.config.resume:
-    await self.runtime.reuse_corpus(bundle_dir=self.config.bundle_dir, documents=self.documents)
-    # 核对本目录全部检查点
-    for record in records:
-        if (record.mode != self.config.mode or record.index_uid != self.runtime.index_uid
-                or record.evaluation_fingerprint != fingerprint):
-            raise ValueError("Incompatible checkpoint. Start a new run without --resume")
-elif target_cases:
-    await self.runtime.prepare_corpus(bundle_dir=self.config.bundle_dir, documents=self.documents)
-completed = {r.case_id: r for r in records if r.case_id in target_cases}
-pending_cases = [case for key, case in target_cases.items() if key not in completed]
-# 写入新记录时传 evaluation_fingerprint=fingerprint
-```
-
-- 沿用 `load_checkpoints`，每次最多读一遍。显式续跑却未读到任何有效记录时拒绝继续。先通过所有校验再开始检索、追加记录或覆盖汇总。旧记录缺指纹时拒绝续跑，普通 `recall` 可复用原索引并另存结果。续跑全部命中时仍校验，保持不建库、不重新查询。
-- 目录、选题范围、限速、重试和预算不参与指纹。任何可回答题的实际查询或标注证据变动，都须新开实验。缩小选题时只汇总所选题目，保留完整检查点，恢复原选题范围时可复用。
-
-### 验收与交接
-
-先从仓库根目录核对 `git status -sb --untracked-files=all`、`git log -5 --oneline`。规划基线为 `06968ccb`。在 [现有运行器测试](../../backend/benchmarks/tests/test_rag_recall_runner.py) 的 FakeRuntime 补充固定参数，将缺 API Key 的既有用例改用新 TOML 格式，确保仍触发原密钥检查。保留原有断言，尤其是恢复原选题后汇总仍一致。按本地约定，本轮未授权新增测试用例或文件，以下专项检查仅临时演练。
-
-1. 参照[现有入口测试](../../backend/tests/integration/test_rag_entrypoints.py)及 [OfflineWorkspace](../../backend/tests/helpers.py)，用临时目录和模拟构造器在进程内调用真实 CLI 的 `smoke` 分支。核对两次都重新建库并完成，未加载正式 TOML、未创建扩展模型，临时目录退出后清除。另模拟建库失败，确认失败退出。不得直接启动会拉取真实模型的命令做验收。
-2. 在隔离目录和模拟组件上跑正式入口。用最小 TOML 连跑两次，同一索引 UID、不同结果目录，首轮成绩保持不变。模拟中途达到预算，通过 stderr 提供的 ID 续跑，只补待答题。更换题目子集、恢复全量、仅调预算均可续跑。检查汇总的有效参数和运行 ID，切分重叠量显式 0 时按块长的 15% 向下取整。
-3. 固定索引，分别改召回参数、有效查询或证据，验证部分、全部和零题重叠时都拒绝混用。另核对旧 TOML、旧检查点、错误运行 ID、互斥参数和危险重建路径。失败时原结果不变。只在测试专属临时根目录模拟重建，核对重建目标和新结果目录、旧成绩仍在、旧 UID 不可续跑。不得将真实工作区作为删除演练目标。
-
-在 `backend/` 只格式化实际修改的 Python 文件，再运行下列检查。
+首发无需等待 L2 合并、服务器选型、TadaAsk 服务部署或 Widget 接入。将文档站构建和发布放在独立工作流（建议 `.github/workflows/docs.yml`），不依赖产品前后端的构建任务。首次安装生成本站锁文件后，在仓库根目录用以下命令复现。
 
 ```powershell
-uv run --no-sync ruff check app tests
-uv run --no-sync ruff check benchmarks/rag/__main__.py benchmarks/rag/runner/config.py benchmarks/rag/runner/recall.py benchmarks/rag/runner/schemas.py benchmarks/rag/runner/tadaask.py benchmarks/tests/test_rag_recall_runner.py
-uv run --no-sync pytest -q -m "not live" benchmarks/tests tests/integration/test_rag_entrypoints.py
-uv run --no-sync python -m benchmarks.rag validate
-uv run --no-sync python -m benchmarks.rag smoke --help
-uv run --no-sync python -m benchmarks.rag recall --help
+pnpm --dir docs/site install --frozen-lockfile
+pnpm --dir docs/site run build
+pnpm --dir docs/site run preview --host 127.0.0.1 --port 4173
 ```
 
-回根目录检查 `git diff --check HEAD`、`git status -sb --untracked-files=all`。在 [PROGRESS.md](PROGRESS.md) 记录实际改动、定向回归、临时演练及未验证项。未经授权不调用真实模型、运行 Live、操作既有数据、提交或推送。
+1. **本地预览。** 打开 `http://127.0.0.1:4173/TadaAsk/`，核对两种语言、桌面和手机。首屏能看懂用途，快速开始、GitHub、首页示例引用均能到达正确位置，正文深链刷新可读，长代码不撑宽页面。
+2. **检查产物。** 对照清单核对每页静态 HTML、正文选择器和示例中的原句。检查图标、分享图、链接、404 和页面标题。确认无私有内容、可执行的 Widget 标签、业务脚本或问答请求。代码块内转义后的示例应保留。此项不启动后端。
+3. **独立发布。** 参考 [仓库 CI](../../.github/workflows/ci.yml) 和 [Pages 自定义工作流](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)。PR 只读构建，使用本站锁文件安装和缓存。核对 Pages 发布源为 GitHub Actions。建议从 `main` 手动触发首发，只上传该版本的站点产物。部署任务依赖本站构建，使用 `github-pages` 环境，仅该任务申请 `pages: write` 与 `id-token: write`。不向工作流提供业务凭据。
+4. **公网验收。** 用实际 Pages 地址检查首页、双语切换、子路径和清单内每页的 HTTP 状态、正文与图片。确认首页的引用能在公开站点跳到指南原文，给双语 README 加上已验证的站点入口。若发布后路径异常，先恢复上一份可用静态产物，修正路径并重建。首次发布无旧版本时先修复再推广。
+5. **交接。** 在进度文件记录站点 URL、发布版本、执行结果、桌面与手机预览、清单位置与数量、实测选择器。若缺少发布权限或实际发布授权，明确记录「构建已验收，尚未公开」和具体缺口。线上可访问后再标「已公开」。L2 的状态不影响此判断。
 
-## 保留的后续事项
+<a id="l2"></a>
 
-- **模型预算按运行实例计数。** [控制器](../../backend/benchmarks/rag/runner/control.py) 每次创建从零开始，符合示例配置的当前执行范围。续跑会追加日志，不从历史日志恢复预算。汇总中的调用数对应本次实例，即使召回指标包含历史检查点。跨运行累计限额留待另评。
+## L2 公开演示的费用和访问控制
 
-- 进程强杀可能留下 PROCESSING、PAUSE_REQUESTED。快照哈希无法区分同一内容的不同执行者。租约、崩溃接管、多进程调度、整源跨存储恢复另行设计。
-- `DocumentContent` 的 `uselist=False` 没有对应唯一约束。继续对重复正文报错并回滚，增加唯一约束前先查重并决定冲突处理方式。
-- 暂留 `SearchHit` 的引用元数据。若改为 Chat 按 Top K 补查，先评估权限、版本一致性和成本。调试信息对外开放前需独立响应模型、权限与脱敏设计。
+**与 L1 同时开始。** 在隔离环境用模拟模型验证 [访客路由](../../backend/app/api/visitor/endpoints/chat.py)、[问答编排](../../backend/app/services/chat/chat_orchestrator.py)和 [DeepSeek 适配器](../../backend/app/providers/adapters/openai_compatible/deepseek.py)。Widget 的限额与错误提示在组件自身验证，不接入文档站。以下参数只供起测。目标是在个人预算下持续提供可验证的 RAG 体验。功能只在明确启用的演示部署生效，普通自托管和管理员保留现有行为。管理员、其他实例和真实评测仍可能消耗同一账户余额，需分开管理。
+
+### L2.1 访问策略和定价依据
+
+[当前限流器](../../backend/app/core/rate_limit.py)已有 IP 与项目的分钟、小时滑动窗口和并发流租约，另有消息字符上限。计数在内存，重启会清空。保留这层用于短时流量。新增时段和持久额度由后端判定，前端只负责提示，所有公开 Widget 共用实例总额度。
+
+- 在 [Settings](../../backend/app/core/config.py) 和 `backend/.env.example` 增加可选策略，建议 `normal`（默认，兼容）、`paused`（拒绝新访客问答）、`demo`（强制全部检查）。演示部署模板显式设为 `paused` 起步，部署前检查生效值，禁止缺配置时回落为 `normal`。只允许指定项目、Widget、官方 Provider 与模型。关闭入口用 `paused` 或代理立即拒绝新流，不把关掉限流器或设限额为 0 当作暂停。
+- [DeepSeek 官方价格表](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)于 2026-12-27 核对。北京时间周一至周五的 09:00–12:00 和 14:00–18:00 为高峰，中国法定节假日除外。周末及其余时段为空闲。价格、模型和日历会变，上线前及调价时重新核对，在部署配置记录核对日期。通用限流器不内置供应商日历。
+- 建议用 `Asia/Shanghai`，配置一周开放区间与可选的指定日期覆盖。周一至周五开放 `[00:00,09:00)`、`[12:00,14:00)`、`[18:00,24:00)`，周末全天。节假日未核实就沿用较窄的每周窗口，核实后显式配置例外。支持主动缩短或整日关闭。对外说明实际演示时间，不能把折扣时段直接当成在线承诺。
+- 以服务器可信时钟换算当地日期，启动时验证时区数据、星期、时间格式、日期和正数上限。跨午夜区间拆分，`24:00` 只作结束值，空列表表示关闭，拒绝零长度和含混配置。日期覆盖优先，再合并连续区间。流量窗口继续用单调时钟。检查时区不可用、账本不可读或策略无效时停止放行并告警。
+- 每个连续开放区间结束前预留缓冲，建议提前 90 秒停止接单，限制单次上游总耗时在 60 秒内，包含建立连接与读流。检索完成、真正发往模型前再验一次时间、日期、暂停和取消状态。已发出的请求在约定时限内收尾，不能假设跨边界一定享受低价。
+
+| 建议起测值                                                                                    | 目的                                                                      |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| 同 IP 同项目 2 次/分钟、8 次/小时，同 IP 全局 3 次/分钟，项目 10 次/分钟                      | 压低突发请求，实测共享网络下的误伤                                        |
+| 同 IP 1 条、项目 2 条并发流，单条 600 字符                                                    | 保护本地检索与连接。代理另限请求体，字符数与 token 分开                   |
+| 实例每天最多 50 次获准提问，输入 200,000、输出 32,000 tokens                                  | 任一额度不能容纳下一次预留就拒绝，即使换 IP、重开会话或重启也不能重置     |
+| 每问最多一次上游尝试，完整输入目标上限 4,096，`max_tokens` 512，另预留 256 输出用于误差及审核 | 只用作测量起点，按实际 usage 调整。先满足请求次数、单次和每日额度，再放行 |
+
+按当日人民币价、`deepseek-flash`、全部输入未命中缓存估算。空闲时每百万输入 1 元、输出 4 元，高峰时分别为 2 元和 8 元。若每天用完上述两项 token 额度，全按空闲价每天约 `0.2 × 1 + 0.032 × 4 = 0.328` 元，30 天约 9.84 元。全按高峰价每天约 0.656 元，30 天约 19.68 元。
+
+这只是访客文本费用试算，未含主机、管理员及其他调用。实际按所有者给出的月预算、当月天数和较高单价反推日额，另留余量。模型用量估算存在误差，应用内限制无法保证供应商账单的绝对上限。另核对账户余额、自动充值和可用的供应商侧限额，保留独立停用能力。
+
+### L2.2 让一次公开提问的成本可预测
+
+1. 在 `backend/app/api/visitor/endpoints/chat.py` 的依赖中处理开流前的校验。对已通过项目、Widget、Origin、消息及模型配置校验的请求，先检查可用性与流租约，再预留日额度。可以保留现有早期短时防刷。预检和开流前被拒的请求不消耗付费日额，不创建会话、不做嵌入、不调模型。避免把 HTTP 拒绝放进 SSE 生成器。
+2. 演示模式要求启用 RAG、存在合规来源，使用 Fast 检索、关闭独立查询改写和思考，建议先取 3 个片段。跳过新会话的模型标题与主动摘要，超长历史只取能容纳的最近完整轮次。仅设 Fast 仍会运行标题和可能的压缩。用访客专用模型调用边界只允许一次主回答流，关闭该调用的 SDK 自动重试，阻止额外结构化或非流式请求。禁止静默切模型、联网工具或无证据时直接闲聊。不改变常规检索模式和管理端功能。
+3. [上下文预算](../../backend/app/services/utils/token_budget.py)按模型档案构造，[访客生成配置](../../backend/app/providers/base.py)另取项目输出值。[现有计数器](../../backend/app/utils/token_counter.py)使用嵌入分词器。把模型、项目及演示的输出限制取有效最小值，用相同输出值推导剩余输入空间。按 [DeepSeek 用量说明](https://api-docs.deepseek.com/zh-cn/quick_start/token_usage/)核实适用的分词及封装开销，预留输入余量。计入系统提示、消息包装、历史、检索块、引用标号和本轮问题，对最终请求再计数。优先丢旧历史和低排名完整片段，保留问题及可引用证据，仍装不下或无有效证据时给提示并停止。裁剪须在 `rag_ready` 前完成，使快照与实际送入模型的标号和内容一致。
+4. 核对 [DeepSeek 公开服务说明](https://api-docs.deepseek.com/zh-cn/guides/build_a_chatbot/)与[内容安全指南](https://api-docs.deepseek.com/zh-cn/guides/safety/)。演示专用请求按官方指引启用 `safety_check.level=high`。现有 [适配器](../../backend/app/providers/adapters/openai_compatible/standard.py)主要读取文本和 usage，须识别输入拒绝及流末 `content_filter`。已展示内容和引用改为安全提示，清理被拒答复，不能留作下一轮上下文，拒答也可能计费。明确处理未收到最终审核状态的中断，不能让错误分支持久化未完成审核的回答。发布前由运营者复核适用的服务条款、审核、AI 标识和数据告知。
+
+### L2.3 预留与结算
+
+建议使用同一 SQLite 数据库和 Alembic 迁移，记录每日汇总与每次预留的唯一 ID、记账日、状态、输入输出预留和实耗。日汇总把未结算预留也算成已占用。按本地自然日分桶，不靠定时清零。禁止先无锁读取余额再分别写入。使用条件更新检查所有上限及受影响行数，预留记录和汇总在同一短事务内提交。
+
+```text
+开流前依赖
+    确认时段、输入、项目和并发许可，取当地日期 D
+    在短事务中确保 D 行存在
+    若未暂停 且 次数+1、输入+本次输入预留、输出+本次输出预留 均不超限
+        同时增加三个计数，插入 held 记录，提交后才允许继续
+    否则拒绝，释放已取得的流租约
+
+发送到上游前
+    核对最终消息、剩余时间、取消状态及记账日
+    若已跨日、关窗、超时或取消，不再发起模型请求
+    用短事务把本次 held 改为 sent，仅第一次转换成功才允许发出
+    释放数据库连接后，调用一次模型，消费流至结束或关闭
+
+收尾，使用原 ID 和 D
+    确认从未发出 → 退还输入输出预留，保留已准入的请求次数，记为 released
+    已发出且有可信最终 usage → 用实际输入和输出替换预留，记为 settled
+    其余情况（如断流缺失 usage 或发送结果不明）→ 保留预留，记为 unknown
+    状态转换与汇总修正在同一事务，重复收尾不得重复退款
+    异常超出预留 → 记录全额差异，暂停新的付费调用并核查估算
+    无论结果都关闭上游、注销生成任务、释放流租约
+```
+
+- 进程崩溃后不自动返还悬挂预留。预留失败、锁超时和库异常均拒绝新付费请求，结算失败保留原占用并告警。收尾覆盖依赖提前退出、客户端断开、任务取消和正常完成。跨日已发请求仍结算到原日。数据库事务不得跨越网络、检索或流等待，遵守根目录的会话与取消规则。
+- 对照 [Chat Completions](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/) 使用最终 `prompt_tokens` 和 `completion_tokens`。若使用仓库归一化字段，则输出为 `output_tokens + reasoning_tokens`。审核 token 已在输出内，缓存命中已在输入内。不能重复累加、把流快照逐块相加或把默认零值当已回报。账本只记必要状态和数字，脱敏事件用请求 ID 关联，不留原始请求、SDK 响应或密钥。
+
+### L2.4 接口、取消与回归
+
+- 保留现有 413、短期限流 429 与 `Retry-After`。建议日额耗尽也返回 429，计划关闭或维护返回 503。提供稳定原因码、安全的 `detail` 与已知时的重试秒数，向上取整至少 1 秒，日额耗尽取下一记账日可用窗口。人工暂停无明确恢复时间就省略重试时间。[当前全局处理器](../../backend/app/main.py)会统一处理 5xx，需为计划关闭提供明确响应，避免丢失可重试信息。允许的 Origin 才能读到相关响应头。
+- 流开启后沿用 `session_ready → generation_start → rag_ready → delta → message_done` 主序列，允许既有的可选事件和 `cancelled`、`error` 分支。中途拒绝或失败用安全事件及错误 ID 收尾，不在 SSE 暴露异常原文，不再试图改 HTTP 状态。控制台和普通自托管兼容。Widget 的 [service](../../frontend/src/widget/services/chat.ts) 和 [状态管理](../../frontend/src/widget/composables/use-widget-chat.ts)分别识别原因和恢复输入，明确区分稍后重试、今天用完、未开放及网络故障。处理已插入的临时消息，不自动重发。
+- 现有取消路由沿用提问限流、返回通配 CORS，且[生成注册表](../../backend/app/services/chat/generation_registry.py)按生成 UID 查找。公开部署前让取消独立于提问次数、并发和开放时段，保留独立防刷。举例，第二个问题占满分钟额度后仍须能停止它。按访客身份类型、项目、Widget 和生成 UID 绑定活跃任务，校验来源及归属，不触及管理员任务。已结束时保持幂等。考虑预检、检索中取消及上游长时间无新块时的取消。
+- 建议验收时对照固定时钟检查窗口前后、午休、周末、覆盖日和跨日。再检查最后一个额度被并发竞争、进程重启不重置、SDK 不重试、断线保守记账、审核拒答不留残文、作用域不匹配无法取消，以及普通自托管和 Admin 回归。缺少自动化覆盖时记录缺口，按约定征得确认再补用例。
+
+按实际改动选跑已有检查。后端在 `backend/`，前端在 `frontend/`。代码变更遵循根目录的格式化、类型及契约同步规则。
+
+```powershell
+uv run pytest -m "not live" tests/unit/test_rate_limit.py tests/unit/test_chat.py tests/integration/test_chat_pipeline.py tests/integration/test_provider_contracts.py
+uv run ruff check app tests
+```
+
+```powershell
+pnpm test:run tests/unit/widget tests/integration/widget tests/unit/shared/sse.test.ts
+pnpm typecheck
+pnpm build:widget
+```
+
+Python 改动先仅对改过的 Python 文件运行 `uv run ruff format`。若 API 契约改变，用隔离的本地 8000 端口服务，在前端执行 `pnpm update-api`，检查生成差异和手写流事件类型。已有测试通过不能替代上面列出的边界验证。
+
+## 后续阶段暂定范围
+
+L1、L2 均完成后，计划会话根据公开站点、实际语料和限额验证结果再细化。当前只保留目标与先后关系。
+
+<a id="l3"></a>
+
+- **L3 选型与部署准备。** 结合受众地区、个人预算，以及嵌入和重排的实测开销选择服务器，确定部署与恢复方案。
+
+<a id="l4"></a>
+
+- **L4 服务部署与 Widget 接入。** 先部署 TadaAsk，按 L1 清单抓取公开指南并建索引，再在已公开的文档站挂载真实 Widget。核对引用、取消、限额、开放时段和管理入口隔离。停用问答时文档站仍可访问。
+
+<a id="l5"></a>
+
+- **L5 短演示与分发。** 录制真实的「提问 → 回答 → 核对出处」，准备短片与社交平台文案，按授权发布。
