@@ -1,0 +1,64 @@
+:root {
+  --tint: #24d3b6;
+  --glow: color-mix(in srgb, var(--tint) 19%, var(--vp-c-bg));
+  --vp-c-text-1: #141416;
+  --vp-c-text-2: #545458;
+  --vp-c-divider: #e3e3e5;
+  --vp-c-bg-soft: #f8f8f9;
+  --vp-c-brand-1: #087665;
+  --vp-c-brand-2: #09806c;
+  --vp-c-brand-3: #0b8977;
+  --vp-c-brand-soft: var(--glow);
+  --vp-font-family-base: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --vp-font-family-mono: "Cascadia Mono", Consolas, monospace;
+  --vp-sidebar-width: 250px;
+  --vp-code-line-highlight-color: var(--glow);
+}
+.dark {
+  --vp-c-bg: #101011;
+  --vp-c-bg-soft: #18181a;
+  --vp-c-bg-alt: #151516;
+  --vp-c-text-1: #f9f9fa;
+  --vp-c-text-2: #b8b8bd;
+  --vp-c-divider: #303033;
+  --vp-c-brand-1: var(--tint);
+  --vp-c-brand-2: #55decc;
+  --vp-c-brand-3: #27ad9d;
+}
+.VPNavBar:not(.has-sidebar) .wrapper .container {
+  max-width: 1152px;
+}
+.vp-doc h1 {
+  letter-spacing: -0.04em;
+  line-height: 1.3;
+}
+/* 直接打开带锚点的链接时，也为顶部导航留出空间 */
+.vp-doc h2[id] {
+  scroll-margin-top: calc(var(--vp-nav-height) + 16px);
+}
+.vp-doc td:first-child {
+  min-width: 10em;
+}
+.vp-doc td code {
+  overflow-wrap: anywhere;
+}
+.vp-doc :is(p, li) {
+  line-height: 1.9;
+}
+.vp-doc mark {
+  background: var(--glow);
+  color: inherit;
+  padding-block: 3px;
+}
+.vp-doc mark code {
+  background-color: transparent;
+}
+:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
