@@ -6,11 +6,11 @@ TadaAsk is a self-hosted knowledge base that answers questions with citations th
 
 Run commands from the directory indicated below.
 
-| Task | Backend (`backend/`) | Frontend (`frontend/`) |
-| --- | --- | --- |
-| Install | `uv sync --group dev` | `pnpm install` |
+| Task    | Backend (`backend/`)                   | Frontend (`frontend/`)                             |
+| ------- | -------------------------------------- | -------------------------------------------------- |
+| Install | `uv sync --group dev`                  | `pnpm install`                                     |
 | Develop | `uv run uvicorn app.main:app --reload` | `pnpm dev` (console) or `pnpm dev:widget` (widget) |
-| Test | `uv run pytest -m "not live"` | `pnpm test:run` |
+| Test    | `uv run pytest -m "not live"`          | `pnpm test:run`                                    |
 
 - Run tests relevant to the change. Use isolated data and mock providers by default.
 - After Python changes, run `uv run ruff format` on the changed Python files only, then `uv run ruff check app tests`.
@@ -37,4 +37,6 @@ Record verified constraints here when the same mistake could recur across projec
 
 - Live tests (`uv run pytest --run-live -m live`), real provider calls and paid services require explicit opt-in.
 - Never hardcode, log or commit secrets. Get explicit approval before deploying, changing production data or credentials, or performing destructive storage operations.
-- Preserve unrelated worktree changes. Commit only when explicitly requested. Follow Conventional Commits with an English type and optional scope.
+- Preserve unrelated worktree changes. Follow Conventional Commits with an English type and optional scope.
+- Do not push directly to `main`. Create a new branch for each feature or change (if not already on one).
+- Name branches with a type prefix such as `feat/<slug>`, `fix/<slug>`, `refactor/<slug>`, or `docs/<slug>`.
