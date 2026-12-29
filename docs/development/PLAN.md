@@ -1,188 +1,224 @@
-# TadaAsk 后端架构升级计划
+# TadaAsk 上线与分发 · L2 访问与费用控制
 
-**本轮只做 [Benchmark 单轮优化](#benchmark-单轮优化)。** P1 至 P5 已合入 `main@06968ccb`，无需重复迁移。执行前先读 [AGENTS.md](../../AGENTS.md)、本地约定和 [PROGRESS.md 的交接](PROGRESS.md#下一会话从这里开始)。
+**执行目标**　让个人维护者能暂停访客问答，按日限制匿名访客的提问次数，并给这台 TadaAsk 的全部在线模型调用设一笔人民币日预算。访客继续使用正常的带引用问答，管理员可以核对费用。默认自托管安装维持原有问答和模型配置。取消接口的来源与归属校验对所有部署生效。
 
-| 阶段 | 已交付的能力 | 合并记录 |
+基线为 `main@c4df5633`。从 [PROGRESS.md](PROGRESS.md) 确认接手位置，再按本文件执行。除“现状”外，下面的字段、表名、流程和参数都是待实现的设计。数值用于隔离验证，尚未批准实际消费。
+
+## 范围与实施顺序
+
+| 单元 | 交付 | 主要改动 | 完成依据 |
+| --- | --- | --- | --- |
+| [L2.1](#l21) | 暂停、内存短期限流和持久日次数 | Settings、访客依赖、SQLite | 同 IP 跨会话和项目共享次数，重启不重置，暂停后仍可取消 |
+| [L2.2](#l22) | 统一输入输出限制，处理 DeepSeek 审核终态 | 模型参数、上下文、引用快照、DeepSeek 适配器 | 实际发出的消息和限制一致，拒答不留残文 |
+| [L2.3](#l23) | 实例级日预算、逐次预留与结算 | Provider 装配、调用边界、独立账本 | 访客、项目管理员和全局管理员共用额度，重试和异常不会漏记或重复退款 |
+| [L2.4](#l24) | 访客提示、取消隔离和回归验收 | CORS、生成注册表、HTTP/SSE、Widget | 关闭、耗尽、拒答和取消各有可恢复的终态，普通部署兼容 |
+
+- L1 在 `codex/l1-docs-site` 独立制作静态站，首页展示产品和使用效果，正文兼作使用部署指南与索引语料，完成即可发布。L2 不读写站点代码，不接入文档站，不要求 L1 合并。用已有本地组件和模拟服务验证。两线完成后再细化 L3 选型与部署准备、L4 真实接入与验证、L5 短片与分发。
+- 只保留一套 Chat。`normal` 对应新限制未启用，`demo` 对应部署时组合限制，`paused` 对应关闭访客入口。这些是操作场景，无需新增模式枚举或复制编排。保留现有模型选择、Fast/Adaptive/Full、改写、重排、思考、标题和历史压缩。辅助调用照样计费。
+- **应用不实现峰谷开关、日历或定时任务。** 首发可全天提供问答。需要限时再由部署层只拦截新访客流，保留 OPTIONS、取消和维护入口。记账日界线只用于额度重置。
+- **不开发 Admin Console 用量展示、统计 API 或通用计费后台。** 本机保留最少的可核对记录与汇总日志，实账看供应商。管理员聊天仍受金额限制。普通管理操作、资料导入、本地嵌入与重排不扣这笔钱。独立进程运行的 benchmarks、其他实例与站外使用同一 Key 的费用不在此账本内。
+
+## 入口与配置
+
+在 [Settings](../../backend/app/core/config.py) 和 [示例环境文件](../../backend/.env.example) 中按单元逐步增加可选配置。[启动装配](../../backend/app/main.py) 创建策略、时钟与持久化服务，[依赖](../../backend/app/api/deps.py) 为每个请求组装不可变参数。对照现有 [Compose](../../compose.yaml) 的 `backend/.env` 加载路径，不向前端传递密钥、日预算或费率。未实现的限制不能提前出现在可启用的配置中。
+
+| 拟议环境变量 | 省略时 | 本地演练值 | 作用 |
+| --- | --- | --- | --- |
+| `VISITOR_CHAT_ENABLED` | `true` | `false` 验证暂停 | 只控制新的访客问答 |
+| `VISITOR_REQUESTS_PER_IP_PER_DAY` | 不限日次数 | `20` | 单实例、同 IP 每自然日获准提问数 |
+| `VISITOR_MAX_INPUT_TOKENS` | 现有上下文策略 | `8192` | 每次访客模型调用最终输入的本地估算上限 |
+| `VISITOR_MAX_OUTPUT_TOKENS` | 现有生成参数 | `1024` | 每次访客模型调用的输出上限 |
+| `DEEPSEEK_VISITOR_SAFETY_LEVEL` | 不附加参数 | `high` | 仅官方 DeepSeek 访客请求，首版只接受显式 `high` |
+| `LLM_DAILY_BUDGET_CNY` | 不记账、不限制 Provider | `5.00` | 本实例所有在线 LLM 调用共享的日预算 |
+
+- 缺省与非法值分开处理。限次及 token 数为正整数，金额用十进制文本精确解析，要求有限、正值、至多两位小数且转换后能安全入库。空串、零、负数、未知等级及溢出在加载配置时报错。临时停访客使用显式开关。`VISITOR_RATE_LIMIT_ENABLED` 只控制原内存限流，不解除已配置的日次数或金额限制。
+- 日次数和金额使用相同的服务端时钟，首版固定北京时间 UTC+08:00 零点换日，时间戳存 UTC。注入可控时钟，不能依赖浏览器、本机时区或后台清零任务。单调时钟继续用于短时间窗口。配置按现有启动方式加载，改环境变量须重载服务，不承诺热生效。
+- 真实环境继续使用单 worker、SQLite 和独立持久卷。写库遵守 [AGENTS.md](../../AGENTS.md)，使用 `async with session_factory() as session, session.begin():`，只读用独立会话。不把等待客户端、模型、检索、分词或存储操作放进写事务。不得复用 Chat 的未提交事务做额度控制。
+
+<a id="l21"></a>
+
+## L2.1 暂停与每日访客次数
+
+**现状。** [限流器](../../backend/app/core/rate_limit.py) 已有按 IP、项目和组合键的分钟/小时滑动窗口及活跃流租约，重启后消失。[访客入口](../../backend/app/api/visitor/endpoints/chat.py) 已校验项目、模型、Widget、Origin 和消息长度。取消却复用了提问的短期限流。`VisitorChatRequest` 仅带消息和可选会话标识，库里的 `visitor_id` 不能当作已验证用户。
+
+### 准入和暂停
+
+1. 保留现有字符上限、内存防刷与并发租约。把日次数检查挂到 **stream 独有的开流前依赖**。该依赖须依赖全部前置校验和租约，避免在后续依赖仍可能拒绝时扣次数。显式组织依赖顺序，避免在 SSE 生成器内才返回 HTTP 错误，亦避免在依赖装配阶段发起模型请求。仅向已验证来源返回具体停用原因。
+2. 全局暂停在有效 Widget 的正常 CORS 范围内返回 `503 visitor_paused`，不新建会话、不做检索、不调用模型。在途回答可完成或被取消。单个 Widget 的永久禁用继续用现有控制台开关。禁用会影响 CORS，不能用它模拟一个访客能读到的维护提示。紧急停新流可在外层代理立即处理。
+3. 从第一步起把 cancel 与提问配额拆开。给 cancel 独立的短时防刷计数，不能更新或依赖提问窗口、日次数、金额或流租约。作用域和跨域细节见 [L2.4](#l24)，未完成前不开放公网。
+
+### 匿名访客口径
+
+首版用可信客户端 IP 近似一人。全站按 IP 计数，不按 Project、Widget、会话或 cookie 拆分。共享网络会共用额度，切换网络可能获得新额度。产品文案写“当前网络今日提问次数已用完”。身份认证、设备指纹及访客独立金额账户均不做。
+
+沿用 `get_client_ip`，在可信边界把 IPv4、IPv6 和 IPv4 映射地址规范化。仅在受控反代链下信任 XFF。当前 Compose 打开此选项，外层须覆盖公网传入的头且内部端口不能直连，参见[代理样例](../../deploy/nginx/tadaask.conf.example)。启用日限额时拿不到可信 IP 就拒绝该请求，不能让任意字符串成为新额度。按日去重只保存必要的规范化地址，不在金额账本、响应或业务日志复写。新表只需短期保留。首次启用前约定清理周期，按日索引独立清理过期计数，换日不依赖清理成功。
+
+### 计数事务
+
+在 [ORM](../../backend/app/db/models.py) 与 [Alembic](../../backend/alembic/versions) 增加 `visitor_daily_requests(day, ip, accepted)`，主键 `(day, ip)`，非负整数计数。基线迁移头为 `9c334119d1f9`，执行前复核。日限额关闭时跳过该表。建议在 `backend/app/services/` 内新建独立的额度服务，保持内存限流器不依赖数据库。
+
+```text
+有效 stream 请求
+    保留短期防刷，校验请求、项目、来源、消息、模型和可用资料
+    检查暂停及已知的金额耗尽状态（L2.3），取得并发租约
+    若启用每日次数，在短事务内执行
+        INSERT (day, ip, accepted=1)
+        ON CONFLICT(day, ip) DO UPDATE SET accepted = accepted + 1
+            WHERE accepted < limit
+        RETURNING accepted
+        没有返回行 → 拒绝并给出到下一本地午夜的 Retry-After
+    提交成功后才进入现有 SSE 流程
+    无论准入失败、取消、断流或成功，取得的租约只释放一次
+```
+
+- 计数口径为**获准进入 Chat 的一条提问**，含追问。预检、取消、无效来源、前置拒绝均不扣日次数。准入后即使没有生成、断开或因后续预算不足失败，也保留这一次，防止反复取消刷检索。一个问题产生多次模型请求仍只计一次。现有流内会话校验若失败也遵循此界线。
+- 禁止无锁的先查后增。SQLite 锁超时、迁移缺失或提交结果不确定时拒绝放行，不回退内存、不自动再扣一次。重启或调低上限不清空当日记录。
+- 验收用同 IP 的两个请求争最后一次，验证只有一条获准。另核对跨项目、跨会话、换 IP、午夜前后、重启、禁用日限额、暂停后取消与拒绝时没有新会话或上游调用。
+
+<a id="l22"></a>
+
+## L2.2 有效输入输出限制与 DeepSeek 审核
+
+### 从现有设置得到本次实际参数
+
+[项目高级设置](../../frontend/src/console/components/project/settings/VisitorAdvancedSettingsSection.vue) 已有最大输出，`ProjectSettings.visitor_max_output_tokens` 默认 1536。[生成配置](../../backend/app/providers/base.py)优先取项目值，[上下文预算](../../backend/app/services/utils/token_budget.py)却只看模型档案。自定义模型可填窗口，目录模型[只允许切换启用](../../backend/app/services/model_profiles.py)。不要新增 ModelProfile 列、前端配置表单或改写管理员保存的原值。
+
+在 [访客依赖](../../backend/app/api/visitor/endpoints/chat.py) 解析出本次的请求策略。策略只作用于访客，并进入[编排](../../backend/app/services/chat/chat_orchestrator.py)和本次使用的模型实例。新 token 限制均未配置时走原路径。主回答和辅助调用在进入各 Provider 的公共调用接口前应用同一个策略，分别校验 `chat`、`stream_chat` 和 `complete_structured`，避免只保护 DeepSeek 或漏掉内部新建的辅助参数。管理员保持现有生成参数，也要经过 L2.3 费用检查。
+
+```text
+window = 模型上下文窗口，缺失时用已有 LLM_DEFAULT_CONTEXT_WINDOW_TOKENS
+requested = 主回答沿用项目 → 模型 → 已有全局输出默认值，辅助请求沿用各自的设置
+output = min(requested, 已声明的模型输出上限, 已配置的部署输出上限)
+input  = min(window - output, 已配置的部署输入上限)
+缺失的可选限制不参与 min，显式非法值不能当作缺失。input 或 output 非正则禁止调用
+主回答按 context_window_tokens=input+output、max_output_tokens=output 创建 TokenBudget
+发送给模型的 max_tokens 与这里的 output 一致
+```
+
+- 假设项目要求 1536，模型允许 4096，部署限制为 1024，实际输出上限取 1024。若项目调到 512 则取 512。每个辅助调用重复使用同一套计算规则和自己的原始上限，不能把标题的 64 提高至 1024。只配置输出限制也要同步主回答的输入空间。
+- 现有 [TokenCounter](../../backend/app/utils/token_counter.py) 由嵌入分词器构造。保留其上下文分配能力，最终用完整消息估算并校验，包含系统提示、当前问题、角色与包装、摘要、历史、RAG 标题和引用编号。`VISITOR_MESSAGE_MAX_CHARS` 仍独立生效。分词器可能对长串文本严重低估，不能把估算当成 DeepSeek 精确用量。预算保护另见 L2.3。
+
+### 让引用、快照和实际输入一致
+
+[检索服务](../../backend/app/services/search/retrieval.py) 目前先返回全部命中和拼好的正文，编排先存快照、发 `rag_ready`，[上下文构建器](../../backend/app/services/chat/context_builder.py) 随后才截断整段字符串。对启用限制的路径，必须把最终选材提前，否则访客可能看到模型根本没读到的引用。
+
+1. 在第一次可能付费的标题调用前，先算系统提示和完整问题。必需部分已超限时尽早拒绝，不能靠删掉问题或系统约束放行。仍走正常检索，按命中顺序把标号、标题、正文与对应快照项作为整体选择，按有效预算分配空间。复用原有比例作为分配参考，最终以完整输入校验为准。
+2. 移除最旧的历史轮次、缩短或移除摘要，必要时删低排名整块证据。至少保留一个可用引用块，已有命中却连一个完整块都装不下时提示缩短提问或新开会话。无检索和原本无命中的路径保留现有语义。不要重新拼接后又对 RAG 字符串做第二次盲截断。
+3. 用同一份入选数据生成 `context` 和 `RAGSnapshot.items`。保留来源、顺序、摘录和一致的 `[[citation:N]]` 映射。最终校验后再发布 `rag_ready`，仍先于首条 `delta`。对高审核流延迟持久化快照，见下节。
+4. 历史长时保留[自动压缩](../../backend/app/services/chat/compaction_service.py)。当前压缩把旧摘要与待压缩消息拼成一次额外调用。若没有可压缩的完整轮次，或该输入也放不下，本轮不写新摘要、不推进压缩位置，按剩余空间取最近完整历史。禁止因窗口变小而循环调用模型。标题、[查询改写](../../backend/app/rag/standalone_rewriter.py)和[查询扩展](../../backend/app/rag/query_expand.py)均在最终请求处校验。可选标题装不下则保留原临时标题，必需的辅助请求装不下则安全结束，不能偷偷改为无检索聊天。
+
+### 审核结果决定回答能否保留
+
+- 在 [DeepSeek Adapter](../../backend/app/providers/adapters/openai_compatible/deepseek.py) 合并 `extra_body.safety_check.level`，保留已有 `thinking`、结构化输出与 `include_usage`。只影响明确配置的官方 DeepSeek 访客调用，覆盖主答和辅助调用。高审核配置遇到不支持该策略的访客 Provider 时明确拒绝，不能静默忽略。普通部署不注入参数。
+- 按 [DeepSeek 内容安全说明](https://api-docs.deepseek.com/zh-cn/guides/safety/) 和 [Chat Completions](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/) 识别输入审核拒绝 `400 Content Exists Risk` 和 `finish_reason=content_filter`。不能把任意 400 都当作拒答。[现有流解析](../../backend/app/providers/adapters/openai_compatible/standard.py) 只取文本和 usage，须读完结尾块，先抓取用量和结束原因，再解析业务结果。即使没有文本也要检查。以下终态检查仅应用于开启高审核的请求。主回答 `stop` 可完成，`length` 明确为截断并提示，未知结束原因、上游中断或没有终态不能当正常完成。
+- 保留实时增量显示。上游可能最后才拒答，已显示的文本无法保证从未被看到。高审核时先在内存保留待写快照，收到允许保留的终态后将正文与快照一起更新。拒答、未通过终态检查的断开和取消，禁止将部分答复写库或带入下轮上下文，前端清掉该条的正文、引用和快照，给出安全提示。`ChatMessageCRUD.update_assistant_message_by_id` 传 `None` 表示不修改，不能靠传空值清除已写快照。保留原始提问和空占位时，构建后续历史和摘要要排除没有有效答复的受保护轮次。
+- 现有标题在生成任务注册及主流程 `try` 之前调用，且捕获所有普通异常。[编排](../../backend/app/services/chat/chat_orchestrator.py) 必须让策略拒绝进入统一的安全终态处理。所有调用一旦明确被审核拒绝，终止本轮，不再经其他调用重试同一输入。辅助调用同样先检查结束原因，再决定能否使用其结果，禁止写入已被拒绝的标题或摘要。普通标题失败仍降级。区分审核、预算、主动取消和断线，不能让通用异常分支把拒绝内容再写回。不要更改未启用审核时已有的合法部分答复保存行为。
+- 验收检查默认配置兼容、项目值低于和高于部署上限、双语长输入、必须保留的内容超限、引用被裁剪、压缩无可选轮次、输入拒绝和已有增量后才拒答。启用高审核与 [L2.4](#l24) 的前端清理逻辑须配套交付。核对实际模型请求、SSE、数据库和下一轮上下文四处结果。
+
+<a id="l23"></a>
+
+## L2.3 全站人民币日预算
+
+**保证范围。** 启用后，应用在发出每一次付费请求前，从同一个 SQLite 账本原子预留本次估算上限。已有占用加上新预留不能超过当天配置。估算误差、供应商改价、未知用量和站外请求仍可能造成账单差异。`5.00` 表示本地每天最多批准的估算金额，不能承诺供应商绝对只扣 5 元。首发应留余量，部署时再核对供应商可用的账户级限制。
+
+### 接入点与计量单位
+
+- [访客入口](../../backend/app/api/visitor/endpoints/chat.py)和[项目及全局管理聊天](../../backend/app/api/admin/endpoints/chat_stream.py)都通过 [completer_factory](../../backend/app/providers/factory.py) 构建模型。把调用方、请求 ID、额度服务及限制作为请求级依赖传入。工厂接收可选策略，应用内启用预算时两个入口都必须注入。离线评测与原有测试替身不引入数据库依赖。
+- 首期只为[官方 Provider](../../backend/app/providers/official.py) 中 `name=deepseek`、非自定义、官方地址 `https://api.deepseek.com`、已有核实费率的精确模型 ID 放行。预算开启时在工厂分派前拒绝其他 Provider、自定义代理和未知模型，防止绕过。上线前核对实际模型目录 ID，不能模糊匹配或假定别名同价。未开预算时保留原有多供应商能力。
+- 在 [OpenAI 兼容适配器](../../backend/app/providers/adapters/openai_compatible/base.py) 生成最终请求后、调用 SDK 前接入可选的计费接口。覆盖普通、结构化和流式三种路径。一个实际出站尝试分配一个唯一 `call_uid`。标题可能早于 `generation_uid`，同一 `request_id` 可以对应多笔费用。改写、扩展、压缩、主回答分别计费，本地缓存命中且未出站时不计费。供应商缓存命中仍按命中价计费。
+- 有预算时关闭 [OpenAI Python SDK 自动重试](https://github.com/openai/openai-python/blob/v2.30.0/README.md#retries)（`max_retries=0`），不自动重放收费请求。若业务另发请求，逐次申请新预留。调用接口只负责接收最终参数、用量和结束状态，数据库操作留在独立服务。不要在 Chat 编排的末尾用一次主回答的统计补算。
+
+### 费率、预留和结算
+
+以 [DeepSeek 人民币价格表](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 为依据，以下为规划时的**高峰价**，单位为元/百万 token。实施和上线前分别复核，记录版本及生效日期。首版把小型费率表放在后端，预留和结算全天用同一版高价，不识别节假日、低峰或折扣。历史明细保留计价版本，不能按新费率回算。
+
+| 请求模型 ID | 输入命中 | 输入未命中 | 输出 |
+| --- | ---: | ---: | ---: |
+| `deepseek-flash` | 0.04 | 2.00 | 8.00 |
+| `deepseek-v4-pro` | 0.30 | 9.00 | 27.00 |
+
+```text
+1 元 = 100 000 000 个整数单位，5 元 = 500 000 000 单位
+单 token 单价 = 表中十进制价格 × 100，Flash 依次为 4、200、800
+预留 R = 保守输入数 × 未命中单价 + (实际请求输出上限 + 审核余量) × 输出单价
+结算 A = hit × 命中单价 + miss × 未命中单价 + completion_tokens × 输出单价
+```
+
+- 先取得最终请求的明确输出上限，管理员同样需要有上限。没有有效上限或无法计价时不发请求。输入预留取本地估计与最终消息、角色、响应格式等序列化 UTF-8 字节数的较大值，另留模板开销。初始可用模板 128、审核 256 token 做离线压力验证，均为待校准假设。该估算偏保守，不能据此宣称精确分词。当 Flash 输入基数为 8192、输出上限为 1024 时，预留基数为 0.024576 元，加上述余量后为 0.026880 元。金额全程使用整数，必要时向上取整，校验范围后入库。
+- 以 [API 用量](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/) 的原始 `prompt_tokens` 和 `completion_tokens` 为准。缓存命中与未命中字段均非负且和等于输入总数才采用拆分，否则把有效输入总数全部按未命中计。输出总数已含思考和[安全审核](https://api-docs.deepseek.com/zh-cn/guides/safety/)的计费 token，不能重复相加，也不能只取 [standard.py](../../backend/app/providers/adapters/openai_compatible/standard.py) 扣除思考后的可见输出。
+- 在结构化解析和业务校验之前读取原始用量，即使 JSON 校验失败也要结算。流式路径保留最后一个有效累计用量块，支持无正文、空 `choices` 和结束原因后才到的统计块，不累加重复块。区分实际零值和缺失字段，不能把默认全零的 `TokenUsage` 当供应商回执。缺失或非法总数按未知处理。
+
+### 持久化与失败处理
+
+在 L2.1 迁移之后追加独立迁移。日汇总 `llm_daily_spend(day PK, used, held, blocked)` 存已结算、仍占用金额和异常停用标记。明细 `llm_call_usage(call_uid PK, day, request_id, caller, provider, model, rate_version, reserved, settled, state, created_at, updated_at)` 补充可空的输入、命中和输出 token 数，按日期和状态索引。金额非负，`settled` 未知时留空。不要级联删除历史账目，不存密钥、IP、提问、回答、检索文本或供应商原始错误。
+
+```text
+准入预查只用于尽早提示，最终决定在每次 SDK 调用前作出
+短事务一
+    取北京时间日期 D，按需创建汇总行
+    UPDATE 当日汇总 SET held = held + R
+        WHERE day = D AND NOT blocked AND R <= limit - used - held
+    未更新 → 预算不足，不发送
+    同事务插入唯一明细 state=held，冲突或失败整体回滚
+确认提交后，若确定尚未发送就被取消或已换日，释放 R 并结束
+否则进入可能已发送区间，事务外调用 SDK，收集最终 usage，关闭响应流
+短事务二，按 call_uid 条件更新 state=held 的明细，只有成功转换者修改 D 的汇总
+    确定未发送 → released，held -= R
+    有可用总数 → settled，held -= R，used += A
+    可能已发送但用量未知 → unknown，held 保留 R
+    A > R → 记足实际估算 A，同时将 D 标记 blocked 并告警
+重复结束回调不产生额外扣款或退款
+```
+
+- 只有“确定从未发送”允许全额释放。发出后拒答、超时、断流、取消、解析失败均优先按有效回执结算。缺失回执保留预留。进程中断遗留的 `held` 不能按超时自动退款。跨日返回始终记在原预留日，新日的下一次模型调用另判。账本不可写、提交结果未知或状态不一致时拒绝新的受影响调用并告警，不能改走未计费路径。恢复时先按唯一 ID 核对已有记录。
+- 在覆盖 SDK 创建、迭代、关闭的 `try/finally` 内完成一次收尾。取消时给关流和独立短事务有限的清理时间，保留原始取消语义，清理失败仍由已提交的占用保护。并发只在数据库短事务内互斥，不串行等待其他模型返回。
+- 请求开始前已知全站用尽则尽早拒绝。获准后某次预留不足时，可选标题允许跳过，必要调用停止本轮并给出预算提示。之前的调用照常结算，不退访客次数。禁止自动降级到另一个付费模型、静默绕过审核或只因预查有余额就放行。
+- 只输出本机结构化摘要，按日区分已结算、占用中、未知和异常。核对时应满足 `used = sum(settled)` 且 `held = sum(reserved where state in (held, unknown))`。`held` 包含未知金额，汇总时不能再加一遍。用请求 ID 关联调用，实际费用通过独立项目和 Key 在 [DeepSeek 用量页面](https://platform.deepseek.com/usage) 核对。无需新增管理界面、公开查询接口或后台轮询。
+- 验收覆盖访客和管理员并发争最后一笔、同一提问触发多笔、结构化解析失败、缓存明细缺失、无回执和重复回调、进程重启、跨日、超预留及未知模型。用假传输统计真实出站次数，预留失败必须为零次。
+
+<a id="l24"></a>
+
+## L2.4 交互契约、取消和回归
+
+### 拒绝与终态
+
+下表给出新策略的稳定原因码和提示含义。后端每个单元同步接好相应错误分支，L2.4 统一验证。Widget 文案沿用现有语言风格。禁止向访客返回余额、模型细节、原始异常或上游响应。
+
+| 情况 | 尚未开流时 | 访客提示与恢复 |
 | --- | --- | --- |
-| P1 配置与资源 | [open_resources](../../backend/app/resources.py) 统一管理数据库、文件和向量存储 | `2e1f5dff` |
-| P2 混合检索 | [HybridSearch](../../backend/app/rag/search/hybrid.py) 供 Chat 与评测共用 | `d28beb24` |
-| P3 索引构建 | [DocumentIndexer](../../backend/app/rag/indexing/indexer.py) 接收解析文档和目标，输出阶段与批次进度 | `ff08291c` |
-| P3.5 业务事务 | [正文准备](../../backend/app/services/indexing/content.py)、[领取与状态转换](../../backend/app/services/indexing/lifecycle.py)、[索引编排](../../backend/app/services/indexing/source_item_indexing.py) 分离 | `ff08291c` |
-| P3.6 缺陷修复 | [任务管理器](../../backend/app/services/jobs/rag_job_manager.py)按条目分配任务，独立关闭慢订阅。手动删除与网页清理共用[删除服务](../../backend/app/services/sources/deletion.py) | `d960de72`、`f8ddaf83` |
-| P4 与查询取消修复 | [RAGRuntime](../../backend/app/rag/runtime.py) 已通过独立读写和资源归属验收。[混合检索](../../backend/app/rag/search/hybrid.py)在取消或全文召回失败时等待在途向量查询退出 | `56f488b2`（PR #24） |
-| P5 入口迁移 | [Web](../../backend/app/main.py) 与[评测](../../backend/benchmarks/rag/runner/tadaask.py)共用 Runtime，评测建库与续跑校验已交付 | `06968ccb`（PR #25） |
+| 短时或并发限制 | `429 rate_limited` | 保留短时等待秒数 |
+| 当日提问次数已满 | `429 visitor_daily_limit` | 当前网络今日次数用完，给到下一次北京时间零点的秒数 |
+| 暂停访客 | `503 visitor_paused` | 演示暂时关闭，不虚构重开时间 |
+| 全站预算不足 | `429 llm_budget_exhausted` | 演示额度不足，稍后再试。待结算款可能释放，不承诺具体时间 |
+| 无法安全计价、读取额度或核实必要配置 | `503 policy_unavailable` | 服务暂不可用，记录脱敏原因供维护者排查 |
+| 必需输入放不下 | `413 input_too_large` | 缩短问题或开新会话，保留已有字符长度校验 |
+| 上游审核拒绝 | 发生在流内，`content_filtered` | 清除本轮生成内容，提示调整问题，不重试 |
 
-## 关键决策及理由
+- **开流前** 保持兼容的 `detail`，补充 `code`，有明确等待时间才返回正整数 `Retry-After`。保留请求标识。仅对策略错误增加结构化字段，不改无关接口。当前 [main.py](../../backend/app/main.py) 会统一处理 `HTTPException` 的 5xx，给可公开的策略错误注册专用处理器，不放宽其他 5xx 的脱敏。让合法跨域响应暴露 `Retry-After` 和现有请求 ID 头，覆盖非 2xx。
+- **开流后** 只走 SSE。保持成功事件顺序 `session_ready → [session_title_updated] → generation_start → [rag_ready] → delta* → message_done`。失败在发生处结束，允许标题阶段早于 `generation_start` 发 `error`。已连接的流只允许一个完成、取消或错误事件。保留 `errorId` 与安全文案，给 [后端事件](../../backend/app/services/schemas.py) 和 [前端类型](../../frontend/src/shared/types/chat-stream.ts) 同步增加可选 `code`、`retryAfterSeconds`。被输出长度截断的已审核答复可保留，用 `message_done` 的可选标记提示截断。不要伪造成功消息。
+- **部分回答** 受审核保护时在 `generation_start` 告知前端需要等待终态，例如可选 `requiresFinalApproval`。拒答、失败、取消或未收到有效终态就断开，都丢弃受保护的临时正文和快照，`cancelled.delta` 传空串。未开保护时保留原有取消语义。`error` 可能发生在占位消息产生之前，不能误删上一轮。
+- [Widget 请求服务](../../frontend/src/widget/services/chat.ts) 优先识别原因码，再按状态码兜底。[聊天状态](../../frontend/src/widget/composables/use-widget-chat.ts) 统一处理 HTTP、SSE 与[流读取](../../frontend/src/shared/api/sse.ts)提前结束，释放忙碌状态、清除本次临时占位和生成 ID。没有终态的 EOF 按中断处理。新会话隔离迟到事件，保留可编辑的问题，不自动重发。管理端复用原有错误提示，验证可选字段不会破坏现有客户端。
 
-目标是在独立 Python 进程打开指定工作区，索引已解析文档、按指定范围检索并释放资源。Web、Benchmark 和未来工具共用核心算法。保留模块化单体、SQLite、Chroma 和现有 ORM。暂不引入 Agent、MCP、插件系统、微服务或独立发行包。
+### 取消不能依赖提问额度
 
-依赖方向保持为入口组装资源，上层服务调用 `app/rag/`。核心算法可依赖显式传入的存储和模型，不反向导入 API、聊天、任务管理或评测。查询扩展影响召回，放在 RAG。多轮改写依赖会话，留在 Chat。
+1. 当前访客 cancel 按 `generation_uid` 直接取消并返回通配跨域头。[Widget CORS](../../backend/app/api/visitor/widget_cors.py) 目前只匹配 stream。将两条路径及其预检都纳入相同的来源策略，删除通配头。对实际 POST 单独校验项目、Widget 归属、启用状态与规范化 Origin。仅禁止浏览器读响应无法阻止取消发生。
+2. 分离来源校验和新提问所需的 Provider、检索与额度校验。[生成注册表](../../backend/app/services/chat/generation_registry.py) 记录调用方类型及访客项目、Widget 标识，取消时先核对作用域。未知、已结束和非本作用域的任务都不能被取消，返回幂等的 `cancelled=false`，避免探测。保留[管理端](../../backend/app/services/chat/session_operations.py)原会话校验。匿名模式的生成 ID 仍需保密。
+3. 收到生成 ID 前客户端只能中断本地请求。注册后在各阶段边界检查取消信号，等待上游首块或两块之间也能停止，无需等下一条文本。取消并回收未完成的异步等待，已开始的向量存储线程按仓库约定等它收尾。用户主动停止且连接存活才发 `cancelled`。客户端断线时释放流、注册项与租约，完成 L2.3 收尾后继续抛出 `CancelledError`，不再写 SSE。收起面板沿用现有行为。
+4. 验收必须含合法跨域预检和失败响应、错误来源、跨项目/Widget/管理端取消、最后一次提问后停止、暂停后停止、上游迟迟不吐字、重复取消、连接断开和新会话不受旧流影响。区分应用策略暂停与进程重启，重启不保证保留在途生成。
 
-- **资源归入口管理。** 每个工作区显式传入配置和依赖。借用方不关闭外部资源。Web 停止时先等待后台 Job 退出，再关闭向量库和数据库。
-- **RAG 负责索引与检索。** [检索模型](../../backend/app/rag/search/models.py)区分授权范围、执行参数与结果。上层[筛选来源](../../backend/app/crud/rag_search.py)，保留管理员与访客的权限差异。空范围短路，[SQLiteSearchReader](../../backend/app/rag/storage/sqlite_search.py) 按范围映射候选，回读详情时复核 `COMPLETED`。保留 RRF 排名、权重、实际执行模式与按次隔离的调试信息。
-- **业务层控制发布。** 本地上传仅存原件，首次索引按需解析，网页抓取直接保存正文。缺失和空正文含义不同。重建时先按旧映射清向量再清片段，空文档也清旧。写入先提交 SQL 映射再写向量，失败可按映射清理。恢复复用正文并重建索引。业务层负责暂停检查点、进度、终态提交与 SSE，Chat 负责会话改写和引用快照。
-- **评测按文档验收。** 评测负责准备语料与清单，业务索引服务负责解析和发布。`SYNC_COMPLETE` 仅表示流程结束，完成数须等于预期且失败、暂停、跳过都为零才写 `index.json`。保留清单复用、文档映射、模型预算、断点续跑和计分口径。
+## 执行与验收清单
 
-## 异步会话与事务规范
+每个单元独立提交，在 [PROGRESS.md](PROGRESS.md) 记下范围、证据与下一步。优先复用已有用例。上述验收场景是覆盖建议，新增用例或测试文件前先说明要覆盖的行为与原因，得到确认后再添加。仅使用隔离 SQLite、可控时钟、假凭据及本地模拟响应。禁止读取真实 Key、付费调用、live 测试、生产数据操作或发布。
 
-**自行创建写会话时，外层管理会话，内层管理事务。** 适用于 API、Service、RAG 存储和评测。沿用 [get_db](../../backend/app/api/deps.py) 和 [SQLiteIndexStore](../../backend/app/rag/storage/sqlite_index.py) 的写法，等价的两层嵌套也可以。
-
-```python
-async with self.session_factory() as session, session.begin():
-    ...  # 短事务内执行数据库写入
-```
-
-- 避免 `async with self.session_factory.begin() as session`，包括 `factory.begin()` 等别名。[锁定版本](../../backend/uv.lock) SQLAlchemy 2.0.49 的 [`_AsyncSessionContextManager.__aexit__`](https://github.com/sqlalchemy/sqlalchemy/blob/rel_2_0_49/lib/sqlalchemy/ext/asyncio/session.py#L1784-L1804) 依次等待事务和会话退出。若前者在提交或回滚时抛错，后者会被跳过。分开管理可确保外层仍执行退出。不能据此断言每次都泄漏连接。
-- 只读用 `async with factory() as session`。借用调用方的会话时保留原事务归属。已有 `session.begin()` 和 `engine.begin()` 不在禁用范围内。等待 worker、解析、嵌入和外部存储操作均放在业务事务外。
-- 后端交付前在仓库根目录运行 `rg -n '\.begin\(\) as session\b' backend/app backend/benchmarks backend/tests`，逐项检查是否为会话工厂。改动会话边界时，用隔离数据库验证正常、事务体出错和提交失败三条路径，检查会话退出、连接归还、异常传播与下一阶段副作用。P3.5 的历史验证见[评审收尾结果](PROGRESS.md#p35-评审收尾结果)。
-
-## 已交付的 Runtime 契约
-
-从 `app.rag.runtime` 导入 [RAGRuntime](../../backend/app/rag/runtime.py)。保留子模块入口，避免 `app.resources` 与 `app.rag` 包初始化时循环导入。公开字段为 `resources`、`indexer`、`searcher` 和 `embedding_tokenizer`。Web 的 TokenCounter 与切分器共用分词器。启动时同步加载模型和分词器，读写共享同一工作区、嵌入实例和全文分词配置。
-
-- `async with RAGRuntime.open(settings=..., migrate=...) as runtime` 自行打开可写工作区。迁移开关只控制 Alembic，两种取值都会初始化 FTS。正常退出或装配失败时由 [open_resources](../../backend/app/resources.py) 先关闭向量库，再关闭数据库。
-- `RAGRuntime.from_resources(settings=..., resources=...)` 同步借用已初始化的资源，外层负责关闭。Runtime 不接管调用方创建的任务。
-- 首次建源时由调用方创建集合，后续使用原集合。索引目标须已提交、由调用方独占且暂不可检索。条目和集合来自同一工作区的同一来源。正常消费完索引进度后才可按身份、版本和状态发布。提前退出应关闭异步生成器，取消或异常时不发布。
-- 取消检索后仍须等待任务退出再释放资源。并行查询取消排队任务，用 [wait_for_storage](../../backend/app/utils/async_tasks.py) 等待已启动的向量操作，按来源顺序收集结果。等待耗时取决于底层存储。
-
-[独立验收](PROGRESS.md#p4-独立运行与验收)和[查询取消修复](PROGRESS.md#查询取消的独立修复)已有交付记录。原实施步骤可用 `git show 56f488b2:docs/development/PLAN.md` 查阅。
-
-[P5 迁移与验收](PROGRESS.md#p5-迁移与验收)已完成。Web 借用工作区，评测自行打开。评测在事务外建集合和保存原件，完整索引后原子发布清单。复用时校验索引指纹和 SQLite 来源，续跑还要核对来源 UID。历史计划见 `git show 06968ccb:docs/development/PLAN.md`。
-
-## Benchmark 单轮优化
-
-**一个阶段交付。** 日常开发用内置 Smoke 快速试跑。正式评测默认复用索引、另存成绩，只有显式指定才续跑或重建。汇总保留生效参数，防止串用不同条件下的成绩。以下路径相对 `backend/`。
-
-只调整 Benchmark 命令入口、配置解析、运行器、使用说明与必要的既有测试。保持下载、构建、静态校验、评分和预算口径不变。不引入实验管理工具，不改 `app/`、数据库、Web 或前端。
-
-### 一条命令试跑
-
-在 [CLI](../../backend/benchmarks/rag/__main__.py) 增加无参数子命令 `smoke`。依赖安装后从 `backend/` 执行 `uv run --group benchmark python -m benchmarks.rag smoke`。它不读取 `recall.toml`，不下载公开数据集，不调用查询扩展模型。仍使用 [Runtime](../../backend/app/rag/runtime.py) 的本地模型配置，首次运行可能联网获取分词器、嵌入和重排模型。在 [README](../../backend/benchmarks/rag/README.md) 将这条命令与无需模型的 `validate` 分开介绍。
-
-在 [recall.py](../../backend/benchmarks/rag/runner/recall.py) 将读取数据包、打开适配器和运行 `RecallRunner` 的逻辑抽成接受 `RecallRunConfig` 的内部异步函数，`run_recall` 和 Smoke 共用。沿用 CLI 的 JSON 输出与标准错误日志，不写临时 TOML。
-
-```python
-# 放在由 CLI 通过 asyncio.run 调用的异步函数内，与 validate 共用内置路径
-bundle = RESOURCE_ROOT / "smoke"
-audit_bundle(bundle, RESOURCE_ROOT / "configs" / "smoke.json")
-with TemporaryDirectory(prefix="tadaask-smoke-") as directory:
-    root = Path(directory)
-    config = RecallRunConfig(
-        bundle_dir=bundle, workspace_dir=root / "workspace", run_dir=root / "run",
-        mode=BenchmarkSearchMode.FAST, resume=False, rebuild_workspace=False,
-    )
-    summary = await _run_config(config)
-# 成功返回前已退出 Runtime，临时路径不出现在终端报告
-```
-
-- 每次重新建库、执行全部可回答题目。只清理本次临时目录，不触碰已有工作区和成绩。终端保留状态、题数、指标和模型尝试数，去掉 `run_id`、`workspace_dir`、`results_path`、`summary_path`。需要持久化时沿用 `recall`。
-- 校验、建库、检索异常沿用命令失败路径，未完成时返回非零退出码。内置数据当前应建库 8 篇，完成 9 题、跳过 1 题，扩展调用为 0。数量用于验收，代码从数据包获得。试跑验证流程，不设模型分数门槛，也不表示全文和向量两路都正常。
-
-### 正式评测的启动方式与目录
-
-**命令决定这次做什么，TOML 保存实验参数。** 在 [CLI](../../backend/benchmarks/rag/__main__.py) 给 `recall` 增加 argparse 互斥组，保留 `--config`。以 `backend/` 为工作目录，下表省略 `uv run --group benchmark python -m benchmarks.rag`。
-
-| 命令 | 工作区 | 结果目录 |
+| 工作目录 | 适用单元 | 已有检查 |
 | --- | --- | --- |
-| `recall` | 首次建库，已有索引按 P5 校验后复用，不兼容就提示 | 新建，执行所有选中的可回答题，保留历史结果 |
-| `recall --resume <run-id>` | 校验并复用已有索引，不重建，找不到或不匹配就停止 | 仅使用指定的已有目录，校验后只补待答题 |
-| `recall --rebuild` | 明确重建当前评测工作区 | 新建，原成绩仍可查看，旧索引 UID 对应的任务不能继续 |
+| `backend/` | L2.1 | `uv run pytest -m "not live" tests/unit/test_rate_limit.py tests/integration/test_database.py tests/integration/test_api.py` |
+| `backend/` | L2.2 | `uv run pytest -m "not live" tests/unit/test_chat.py tests/unit/test_search.py tests/integration/test_chat_pipeline.py tests/integration/test_provider_contracts.py` |
+| `backend/` | L2.3 | `uv run pytest -m "not live" tests/integration/test_database.py tests/integration/test_provider_contracts.py tests/integration/test_chat_pipeline.py tests/integration/test_api.py` |
+| `backend/` | L2.4 | `uv run pytest -m "not live" tests/integration/test_api.py tests/integration/test_chat_pipeline.py tests/unit/test_request_logging.py tests/unit/test_rate_limit.py` |
+| `frontend/` | L2.4 及契约变更 | `pnpm test:run tests/unit/widget tests/integration/widget tests/unit/shared/sse.test.ts tests/unit/console/global-chat-store.test.ts`，`pnpm typecheck`，`pnpm build:widget` |
 
-**配置与兼容。** 在 [配置加载](../../backend/benchmarks/rag/runner/config.py) 集中解析目录。示例的 `[benchmark]` 最小只需 `mode = "fast"`。保留正式评测的 TOML 入口、既有模型校验和相对 `backend/` 解析路径的规则。`smoke` 无需配置文件。
-
-- `bundle_dir` 默认 `data/benchmarks/rag/bundles/v1`，对应工作区沿用原示例 `data/benchmarks/rag/workspaces/baseline-v1`，可直接复用现有索引。保留 `workspace_dir` 作为可选覆盖，适合并存不同切分实验。显式选择其他数据包时，用 `workspaces/<数据包目录名>` 作为默认位置。同名包可显式指定不同工作区，指纹不符时不得自动覆盖。
-- 结果统一放在 `data/benchmarks/rag/runs/<run-id>`。新运行用模式和 UTC 时间生成可读 ID，带微秒，正式入口在配置校验通过后、打开适配器前用 `mkdir(parents=True, exist_ok=False)` 独占创建新结果目录，冲突就报错，禁止落入旧目录。ID 就是目录名。正式运行开始前将 ID 和结果目录输出到 stderr，便于中断后找到它。最终汇总也包含 `run_id`（取 `config.run_dir.name`），stdout 仍为 JSON。无需“最近一次”指针、注册表或扫描目录。
-- `--resume` 只接受单个目录名。拒绝空值、路径和越界引用，解析后必须是 runs 的直接子目录，且存在非空 `recall.jsonl`。没有完成记录时直接重新 `recall`。续跑沿用当前指定的 TOML，不从结果恢复凭据。无需手工指定 `run_dir`。
-- 从 [示例](../../backend/benchmarks/rag/recall.example.toml) 移除 `run_dir`、`rebuild_workspace` 和 `resume`。旧 TOML 含这些键时，一次列出需移除的键及替代命令，停止且不改任何目录。不要静默忽略旧的续跑意图，避免意外重跑消耗模型预算。README 给出迁移示例，不改用户本地 TOML。
-
-**沿用现有内部配置。** 在 `run_recall` 和 `load_recall_config` 原路径参数后增加可选关键字 `resume_id=None, rebuild=False`，由同一个加载入口将 CLI 意图转换为 [RecallRunConfig](../../backend/benchmarks/rag/runner/schemas.py)。保留具体路径和现有两个内部字段，避免将 CLI 逻辑传到检索层。移除 [run_recall](../../backend/benchmarks/rag/runner/recall.py) 中启动前逐个 unlink 结果文件的代码。
-
-```python
-# 只从本次命令派生动作，拒绝程序化调用同时传两项
-if rebuild and resume_id is not None:
-    raise ValueError("Choose either --rebuild or --resume")
-resume = resume_id is not None
-run_id = resume_id if resume else new_run_id(mode)
-run_dir = runs_root / run_id
-# 配置对象显式传 resume=resume, rebuild_workspace=rebuild
-```
-
-- 在正式入口先验证参数、数据包清单及路径，确保语料、工作区与结果目录互不嵌套。`--rebuild` 进入适配器前复用现有选题逻辑，无效题号或未选中可回答题时提前报错，避免先删索引。`--resume` 在打开 Runtime 前要求正式清单存在，这里的复用指不建库，初始化数据库与 FTS 仍需要可写目录。运行器始终调用 `reuse_corpus`，不得因本次所选题目与历史记录无交集而走新建路径。
-- [适配器](../../backend/benchmarks/rag/runner/tadaask.py) 保留唯一的工作区重建位置。两个内部开关同时为真时直接拒绝。仅允许显式 `--rebuild` 删除解析后严格位于本项目 `data/benchmarks/rag/workspaces/` 下的专用子目录。禁止根目录、链接跳转、与数据包或结果目录重叠的目标。非空目标需有 `index.json` 或 `index.json.tmp` 作为工作区标记，无法确认时提示改用新工作区。普通运行和续跑均不可删库。自定义外部工作区仍可正常构建与复用。
-- 将旧报错中的 `rebuild_workspace=true`、`resume=false` 和手工切换 `run_dir` 提示更新为对应命令。原有运行预算仍按本次控制器实例计算。
-
-### 正式成绩与续跑
-
-P5 已校验语料和建库参数，检查点也绑定了索引 UID。但同一索引允许调整召回参数。当前运行器按模式和题目 ID 查找成绩，即使改了 `top_k` 或标准证据，也可能跳过检索。因此复用一份生效参数同时服务于汇总与续跑校验，**不改 P5 的索引指纹和 `index.json`**。
-
-**参数从执行位置取。** 在[适配器](../../backend/benchmarks/rag/runner/tadaask.py)中使用现有 `index_options`，保留 `Settings` 解析后的切分量与嵌入信息。将 `retrieve` 里创建的 [HybridSearchOptions](../../backend/app/rag/search/models.py) 改为每次装配构造一次，只读复用。用同一实例的 `model_dump(mode="json")` 取得检索默认值和覆盖值。在 `open` 中将实际生效的重排后端和模型名传给 `_build`，不要并入 `index_options`，否则会使旧索引失效。由适配器向运行器提供一个仅含下列字段的 `parameters` 字典。
-
-| 字段 | 内容 |
-| --- | --- |
-| `index` | 现有 `index_options`，含版本、策略、切分参数、嵌入后端与模型 |
-| `search` | 实际传给检索器的选项，含请求模式、候选数、重排开关及阈值 |
-| `rerank` | 启用时取 Settings 中的重排后端、模型名，关闭时为 `None` |
-| `query_expansion` | Adaptive 和 Full 使用的提供方与模型名，Fast 为 `None` |
-
-将 `parameters` 写入 `recall-summary.json` 和返回结果。保留原字段与 [Recall@1、3、5 口径](../../backend/benchmarks/rag/runner/results.py)。只采集表中字段，不序列化整个 Settings、TOML、密钥或服务地址。报告记录请求配置，不声称识别了实际分支、远端同名模型的版本或代码变化。此类变化仍需独立结果目录。
-
-**同一次运行只用一套实验条件。** 在 [RetrievalRecord](../../backend/benchmarks/rag/runner/schemas.py) 增加 `evaluation_fingerprint: str | None = None`，允许解析旧 JSONL。按生效参数和完整可回答题集计算一次 [stable_hash](../../backend/app/utils/cache_keys.py)，每条新成绩携带同一值，无需额外的运行清单。使用有效查询和计分证据，按题目 ID 排序。选择不同子集时仍能续跑，即使这次全选了新题，也不会把不同参数下的结果追加到同一目录。
-
-```python
-# RecallRunner.run 内，先用原逻辑选出 target_cases
-records = load_checkpoints(self.results_path, resume=self.config.resume)
-# 完整可回答题集决定兼容性，case_ids 仅控制执行和汇总范围
-fingerprint = stable_hash({
-    "parameters": self.runtime.parameters,
-    "cases": [
-        [case.id, case.expected_standalone_query or case.question,
-         [e.model_dump(mode="json") for e in case.gold_evidence]]
-        for case in sorted(self.cases, key=lambda c: c.id)
-        if case.question_type != QuestionType.UNANSWERABLE
-    ],
-})
-if self.config.resume:
-    await self.runtime.reuse_corpus(bundle_dir=self.config.bundle_dir, documents=self.documents)
-    # 核对本目录全部检查点
-    for record in records:
-        if (record.mode != self.config.mode or record.index_uid != self.runtime.index_uid
-                or record.evaluation_fingerprint != fingerprint):
-            raise ValueError("Incompatible checkpoint. Start a new run without --resume")
-elif target_cases:
-    await self.runtime.prepare_corpus(bundle_dir=self.config.bundle_dir, documents=self.documents)
-completed = {r.case_id: r for r in records if r.case_id in target_cases}
-pending_cases = [case for key, case in target_cases.items() if key not in completed]
-# 写入新记录时传 evaluation_fingerprint=fingerprint
-```
-
-- 沿用 `load_checkpoints`，每次最多读一遍。显式续跑却未读到任何有效记录时拒绝继续。先通过所有校验再开始检索、追加记录或覆盖汇总。旧记录缺指纹时拒绝续跑，普通 `recall` 可复用原索引并另存结果。续跑全部命中时仍校验，保持不建库、不重新查询。
-- 目录、选题范围、限速、重试和预算不参与指纹。任何可回答题的实际查询或标注证据变动，都须新开实验。缩小选题时只汇总所选题目，保留完整检查点，恢复原选题范围时可复用。
-
-### 验收与交接
-
-先从仓库根目录核对 `git status -sb --untracked-files=all`、`git log -5 --oneline`。规划基线为 `06968ccb`。在 [现有运行器测试](../../backend/benchmarks/tests/test_rag_recall_runner.py) 的 FakeRuntime 补充固定参数，将缺 API Key 的既有用例改用新 TOML 格式，确保仍触发原密钥检查。保留原有断言，尤其是恢复原选题后汇总仍一致。按本地约定，本轮未授权新增测试用例或文件，以下专项检查仅临时演练。
-
-1. 参照[现有入口测试](../../backend/tests/integration/test_rag_entrypoints.py)及 [OfflineWorkspace](../../backend/tests/helpers.py)，用临时目录和模拟构造器在进程内调用真实 CLI 的 `smoke` 分支。核对两次都重新建库并完成，未加载正式 TOML、未创建扩展模型，临时目录退出后清除。另模拟建库失败，确认失败退出。不得直接启动会拉取真实模型的命令做验收。
-2. 在隔离目录和模拟组件上跑正式入口。用最小 TOML 连跑两次，同一索引 UID、不同结果目录，首轮成绩保持不变。模拟中途达到预算，通过 stderr 提供的 ID 续跑，只补待答题。更换题目子集、恢复全量、仅调预算均可续跑。检查汇总的有效参数和运行 ID，切分重叠量显式 0 时按块长的 15% 向下取整。
-3. 固定索引，分别改召回参数、有效查询或证据，验证部分、全部和零题重叠时都拒绝混用。另核对旧 TOML、旧检查点、错误运行 ID、互斥参数和危险重建路径。失败时原结果不变。只在测试专属临时根目录模拟重建，核对重建目标和新结果目录、旧成绩仍在、旧 UID 不可续跑。不得将真实工作区作为删除演练目标。
-
-在 `backend/` 只格式化实际修改的 Python 文件，再运行下列检查。
-
-```powershell
-uv run --no-sync ruff check app tests
-uv run --no-sync ruff check benchmarks/rag/__main__.py benchmarks/rag/runner/config.py benchmarks/rag/runner/recall.py benchmarks/rag/runner/schemas.py benchmarks/rag/runner/tadaask.py benchmarks/tests/test_rag_recall_runner.py
-uv run --no-sync pytest -q -m "not live" benchmarks/tests tests/integration/test_rag_entrypoints.py
-uv run --no-sync python -m benchmarks.rag validate
-uv run --no-sync python -m benchmarks.rag smoke --help
-uv run --no-sync python -m benchmarks.rag recall --help
-```
-
-回根目录检查 `git diff --check HEAD`、`git status -sb --untracked-files=all`。在 [PROGRESS.md](PROGRESS.md) 记录实际改动、定向回归、临时演练及未验证项。未经授权不调用真实模型、运行 Live、操作既有数据、提交或推送。
-
-## 保留的后续事项
-
-- **模型预算按运行实例计数。** [控制器](../../backend/benchmarks/rag/runner/control.py) 每次创建从零开始，符合示例配置的当前执行范围。续跑会追加日志，不从历史日志恢复预算。汇总中的调用数对应本次实例，即使召回指标包含历史检查点。跨运行累计限额留待另评。
-
-- 进程强杀可能留下 PROCESSING、PAUSE_REQUESTED。快照哈希无法区分同一内容的不同执行者。租约、崩溃接管、多进程调度、整源跨存储恢复另行设计。
-- `DocumentContent` 的 `uselist=False` 没有对应唯一约束。继续对重复正文报错并回滚，增加唯一约束前先查重并决定冲突处理方式。
-- 暂留 `SearchHit` 的引用元数据。若改为 Chat 按 Top K 补查，先评估权限、版本一致性和成本。调试信息对外开放前需独立响应模型、权限与脱敏设计。
+- Python 改动只对已改 Python 文件运行 `uv run ruff format`，再执行 `uv run ruff check app tests`。API 契约更改后，使用更新后的隔离本地 API（8000 端口）在 `frontend/` 运行 `pnpm update-api` 并检查生成差异。避免默认启动时联网下载模型或操作真实数据库。手写 SSE 类型需要单独核对。
+- [测试装配](../../backend/tests/conftest.py) 使用 ORM 建表且手工装配状态，新增服务也要注入。另在临时数据库验证空库升到最新和从旧迁移头逐步升级，保留已有会话、设置与历史记录。[FakeCompleter](../../backend/tests/helpers.py) 绕过 SDK，无法证明实际请求参数及计费正确。用本地模拟传输捕获请求、用量、取消和重试，确保不会访问公网。
+- 整体验收按“配置全部省略 → 启用示例组合 → 暂停访客 → 恢复 → 重启 → 跨午夜”走一遍。复核默认多 Provider、管理聊天、访客引用问答、辅助调用与异常清理。记录获准次数、实际出站数、逐笔明细和日汇总的对应关系，不能用已有测试通过代替尚未验证的场景。
+- 回退时先阻止新付费流量，保留账本和日计数。访客暂停后管理端仍可消费，必要时在部署层一并封住管理聊天。恢复前核对同日余额和迁移兼容性，旧版本不识别限额时不得直接恢复公网问答。L2 只写并验证本地步骤，实际部署和任何破坏性回退另行授权。
