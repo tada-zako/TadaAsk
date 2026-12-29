@@ -141,7 +141,7 @@ pnpm dev:widget
 前端 Admin Console 在 **Project** 页面的 **Widget deployments** 部分可以生成用于嵌入到网站的实际部署代码，基本形式如下：
 
 ```html
-<script src="https://your-domain.example/widget/tada-ask-widget.js"></script>
+<script type="module" src="https://your-domain.example/widget/tada-ask-widget.js"></script>
 
 <tada-ask-widget
   api-base-url="https://your-domain.example/api"

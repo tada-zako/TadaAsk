@@ -10,7 +10,7 @@ Widget CSS 样式的定义，请使用本文列出的公开 CSS 变量，而不�
 ## 部署示例
 
 ```html
-<script src="https://your-domain.example/widget/tada-ask-widget.js"></script>
+<script type="module" src="https://your-domain.example/widget/tada-ask-widget.js"></script>
 
 <tada-ask-widget
   api-base-url="https://your-domain.example/api"

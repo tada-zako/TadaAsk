@@ -9,7 +9,7 @@ The Widget uses Shadow DOM, so host-page selectors such as `button` or `.class` 
 ## Deployment example
 
 ```html
-<script src="https://your-domain.example/widget/tada-ask-widget.js"></script>
+<script type="module" src="https://your-domain.example/widget/tada-ask-widget.js"></script>
 
 <tada-ask-widget
   api-base-url="https://your-domain.example/api"

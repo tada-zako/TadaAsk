@@ -139,7 +139,7 @@ pnpm dev:widget
 The **Widget deployments** section on a project's page in the admin console generates the actual embed code. It looks like this:
 
 ```html
-<script src="https://your-domain.example/widget/tada-ask-widget.js"></script>
+<script type="module" src="https://your-domain.example/widget/tada-ask-widget.js"></script>
 
 <tada-ask-widget
   api-base-url="https://your-domain.example/api"
