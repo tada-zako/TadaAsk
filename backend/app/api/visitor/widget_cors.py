@@ -10,10 +10,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from loguru import logger
 
 from app.db.models import Project, ProjectWidget
+from app.services.chat.generation_registry import GenerationRegistry
 from app.utils import normalize_origin
 
 
-# TODO: 这里查库的 IO 可能性能有消耗，MVP 阶段不加 Cache
 class WidgetScopedCORSMiddleware:
     """
     visitor 侧 widget 请求 API 的 widget scoped CORS 中间件；
@@ -24,7 +24,7 @@ class WidgetScopedCORSMiddleware:
     # 路径匹配正则
     _path_pattern = re.compile(
         r"^/visitor/project/(?P<project_uid>[^/]+)/widget/"
-        r"(?P<widget_uid>[^/]+)/(?:chat/stream|generation/[^/]+/cancel)/?$"
+        r"(?P<widget_uid>[^/]+)/(?:chat/stream|generation/(?P<generation_uid>[^/]+)/cancel)/?$"
     )
 
     def __init__(
@@ -32,9 +32,11 @@ class WidgetScopedCORSMiddleware:
         app: ASGIApp,
         *,
         session_factory: Callable[[], AsyncSession],
+        generation_registry: Callable[[], GenerationRegistry],
     ) -> None:
         self.app = app
         self.session_factory = session_factory
+        self.generation_registry = generation_registry
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """中间件入口函数，处理 CORS 逻辑"""
@@ -75,6 +77,7 @@ class WidgetScopedCORSMiddleware:
         *,
         project_uid: str,
         widget_uid: str,
+        generation_uid: str | None,
         request_origin: str,
     ) -> bool:
         """解析请求 origin，判断是否允许"""
@@ -84,7 +87,13 @@ class WidgetScopedCORSMiddleware:
         except ValueError:
             return False
 
-        # 先读取部署配置，再用普通 Python 值比较，避免 Result 被重复消费。
+        if generation_uid is not None:
+            scope = self.generation_registry().cancel_scope(
+                generation_uid, project_uid, widget_uid
+            )
+            return scope is not None and scope.origin == normalized_origin
+
+        # 仅新提问需要读取当前部署配置
         stmt = (
             select(ProjectWidget.site_origin)
             .join(Project, Project.id == ProjectWidget.project_id)
@@ -123,9 +132,12 @@ class WidgetScopedCORSMiddleware:
         failures: list[str] = []
 
         # 检查 origin 是否允许
+        if request_headers["access-control-request-method"] != "POST":
+            failures.append("method")
         if await self._is_allowed_origin(
             project_uid=match.group("project_uid"),
             widget_uid=match.group("widget_uid"),
+            generation_uid=match.group("generation_uid"),
             request_origin=requested_origin,
         ):
             # logger.debug("preflight 请求 CORS 通过")
@@ -164,6 +176,7 @@ class WidgetScopedCORSMiddleware:
         is_allowed = await self._is_allowed_origin(
             project_uid=match.group("project_uid"),
             widget_uid=match.group("widget_uid"),
+            generation_uid=match.group("generation_uid"),
             request_origin=requested_origin,
         )
 

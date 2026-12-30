@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from app.api.visitor.endpoints.chat import get_visitor_completer
 from app.core.config import DatabaseConfig
@@ -22,6 +22,7 @@ from app.db.models import (
     Provider,
     VisitorDailyRequest,
 )
+from app.services.chat.generation_registry import VisitorScope
 from app.services.visitor_quota import VisitorQuota
 from tests.helpers import FakeCompleter, FakeStreamedResponse
 
@@ -226,6 +227,77 @@ async def test_preflight_invalid_source_and_unavailable_quota(
     assert not fake.chat_calls and not fake.stream_calls and not fake.structured_calls
 
 
+async def test_cancel_uses_only_registered_scope_without_sql(
+    app, client, db_session, visitor
+):
+    _, first, second = visitor
+    project_uid, widget_uid = first.split("/")[3::2]
+    registry = app.state.generation_registry
+    generation = registry.register(
+        session_uid="visitor",
+        visitor_scope=VisitorScope(project_uid, widget_uid, ORIGIN),
+    )
+    uid = generation.generation_uid
+    path = f"/generation/{uid}/cancel"
+    url = first + path
+    preflight = {**HEADERS, "Access-Control-Request-Method": "POST"}
+    widget = await db_session.scalar(
+        select(ProjectWidget).where(ProjectWidget.uid == widget_uid)
+    )
+    widget.is_enabled = False
+    widget.site_origin = "https://changed.test"
+    await db_session.commit()
+
+    statements = []
+    engine = db_session.get_bind()
+
+    def record_sql(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        allowed = await client.options(url, headers=preflight)
+        assert allowed.status_code == 204
+        assert allowed.headers["Access-Control-Allow-Origin"] == ORIGIN
+        denied = await client.options(
+            url, headers={**preflight, "Origin": widget.site_origin}
+        )
+        assert denied.status_code == 400
+        assert "Access-Control-Allow-Origin" not in denied.headers
+        for headers in ({}, {"Origin": "null"}, {"Origin": widget.site_origin}):
+            response = await client.post(url, headers=headers)
+            assert response.status_code == 403
+            assert "Access-Control-Allow-Origin" not in response.headers
+        for other in (second, first.replace(widget_uid, "other")):
+            response = await client.post(other + path, headers=HEADERS)
+            assert response.json()["cancelled"] is False
+            assert "Access-Control-Allow-Origin" not in response.headers
+        assert not generation.cancel_event.is_set()
+
+        origin = "https://EXAMPLE.test:443"
+        cancelled = await client.post(url, headers={"Origin": origin})
+        assert cancelled.json()["cancelled"] is True
+        assert cancelled.headers["Access-Control-Allow-Origin"] == origin
+        assert "Origin" in cancelled.headers["Vary"]
+        assert generation.cancel_event.is_set()
+        repeated = await client.post(url, headers=HEADERS)
+        assert repeated.json()["cancelled"] is False
+        registry.unregister(uid)
+        late = await client.post(url, headers=HEADERS)
+        assert late.json()["cancelled"] is False
+        assert late.headers["Access-Control-Allow-Origin"] == ORIGIN
+
+        admin = registry.register(session_uid="admin")
+        protected = await client.post(
+            first + f"/generation/{admin.generation_uid}/cancel", headers=HEADERS
+        )
+        assert protected.json()["cancelled"] is False
+        assert not admin.cancel_event.is_set()
+    finally:
+        event.remove(engine, "before_cursor_execute", record_sql)
+    assert statements == []
+
+
 async def test_cancel_while_paused_with_all_question_limits_reached(
     app, client, visitor, monkeypatch
 ):
@@ -267,6 +339,8 @@ async def test_cancel_while_paused_with_all_question_limits_reached(
         assert cancel.headers["Access-Control-Allow-Origin"] == ORIGIN
         limited = await client.post(first + path, headers=HEADERS)
         assert limited.status_code == 429 and limited.json()["code"] == "rate_limited"
+        assert limited.headers["Access-Control-Allow-Origin"] == ORIGIN
+        assert int(limited.headers["Retry-After"]) > 0
     finally:
         resume.set()
         response = await request

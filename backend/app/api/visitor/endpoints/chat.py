@@ -130,21 +130,25 @@ async def valid_visitor_widget(
         # 判断 widget 是否启用
         raise HTTPException(status_code=403, detail="Project widget is disabled")
 
-    # CORS 只约束浏览器读取响应，实际操作前仍需检查来源
+    if _request_origin(request) != widget.site_origin:
+        raise HTTPException(
+            status_code=403, detail="Origin is not allowed for this widget"
+        )
+    return VisitorScope(
+        project_uid=project_uid, widget_uid=widget_uid, origin=widget.site_origin
+    )
+
+
+def _request_origin(request: Request) -> str:
+    """CORS 只约束浏览器读取响应，实际操作前仍需检查来源"""
     origin = request.headers.get("origin")
     if not origin:
         raise HTTPException(status_code=403, detail="Origin header is required")
 
     try:
-        if normalize_origin(origin) != widget.site_origin:
-            raise HTTPException(
-                status_code=403,
-                detail="Origin is not allowed for this widget",
-            )
+        return normalize_origin(origin)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail="Invalid Origin header") from exc
-
-    return VisitorScope(project_uid=project_uid, widget_uid=widget_uid)
 
 
 VisitorScopeDeps = Annotated[VisitorScope, Depends(valid_visitor_widget)]
@@ -359,18 +363,29 @@ async def stream_chat(
     responses={429: _policy_response(VisitorRateLimitError.code)},
 )
 async def cancel_visitor_generation(
-    scope: VisitorScopeDeps,
+    request: Request,
     client_ip: ClientIPDeps,
     rate_limiter: VisitorRateLimiterDeps,
     generation_registry: GenerationRegistryDeps,
     generation_uid: Annotated[str, Path(..., description="生成任务 UID")],
+    project_uid: Annotated[str, Path(..., description="Project UID")],
+    widget_uid: Annotated[str, Path(..., description="Widget UID")],
 ):
     """取消 visitor 侧活跃 LLM 生成；已结束时幂等 no-op"""
+    origin = _request_origin(request)
+    scope = generation_registry.cancel_scope(generation_uid, project_uid, widget_uid)
+    if scope and origin != scope.origin:
+        raise HTTPException(
+            status_code=403, detail="Origin is not allowed for this widget"
+        )
     await rate_limiter.check_request(
-        ip=client_ip or "unknown", project_uid=scope.project_uid, cancel=True
+        ip=client_ip or "unknown",
+        project_uid=scope.project_uid if scope else None,
+        cancel=True,
     )
     return VisitorChatCancelResponse(
-        widget_uid=scope.widget_uid,
+        widget_uid=widget_uid,
         generation_uid=generation_uid,
-        cancelled=generation_registry.cancel_visitor(generation_uid, scope),
+        cancelled=scope is not None
+        and generation_registry.cancel_visitor(generation_uid, scope),
     )

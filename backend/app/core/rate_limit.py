@@ -52,7 +52,7 @@ class VisitorRateLimiter:
         self._last_cleanup_time = time.monotonic()  # 上一次清理的时间戳
 
     async def check_request(
-        self, *, ip: str, project_uid: str, cancel: bool = False
+        self, *, ip: str, project_uid: str | None, cancel: bool = False
     ) -> None:
         """
         检查 visitor 请求是否超过限流阈值
@@ -69,6 +69,15 @@ class VisitorRateLimiter:
 
             # 取消复用分钟阈值，但独立计数，不受提问的小时窗口影响
             prefix = "cancel:" if cancel else ""
+            if cancel and project_uid is None:
+                # 未识别的取消请求只按 IP 限流，避免为任意路径创建计数或耗尽其他项目窗口
+                self._check_window(
+                    key=f"cancel:ip:1m:{ip}",
+                    window=60,
+                    limit=self.ip_per_minute,
+                    now=now,
+                )
+                return
             checks = [
                 # key(rule:window:ip:project_uid), window in seconds, limit
                 (f"ip_project:1m:{ip}:{project_uid}", 60, self.ip_project_per_minute),

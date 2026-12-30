@@ -369,6 +369,7 @@ def create_app(*, app_settings: Settings | None = None) -> FastAPI:
     app.add_middleware(
         WidgetScopedCORSMiddleware,
         session_factory=lambda: app.state.session_factory(),
+        generation_registry=lambda: app.state.generation_registry,
     )
     # 最后添加以包裹其他用户中间件，确保 CORS 预检和流式响应也具备请求日志。
     app.add_middleware(RequestLoggingMiddleware)
