@@ -286,12 +286,23 @@ async def test_cancel_uses_only_registered_scope_without_sql(
         assert cancelled.headers["Access-Control-Allow-Origin"] == origin
         assert "Origin" in cancelled.headers["Vary"]
         assert generation.cancel_event.is_set()
+        # 在仍有活跃快照时验证限流响应，避免与真实流的注销竞争
+        app.state.visitor_rate_limiter.enabled = True
         repeated = await client.post(url, headers=HEADERS)
         assert repeated.json()["cancelled"] is False
+        limited = await client.post(url, headers=HEADERS)
+        assert limited.status_code == 429 and limited.json()["code"] == "rate_limited"
+        assert limited.headers["Access-Control-Allow-Origin"] == ORIGIN
+        assert int(limited.headers["Retry-After"]) > 0
+        app.state.visitor_rate_limiter.enabled = False
         registry.unregister(uid)
         late = await client.post(url, headers=HEADERS)
+        assert late.status_code == 200
         assert late.json()["cancelled"] is False
-        assert late.headers["Access-Control-Allow-Origin"] == ORIGIN
+        assert "Access-Control-Allow-Origin" not in late.headers
+        late_preflight = await client.options(url, headers=preflight)
+        assert late_preflight.status_code == 400
+        assert "Access-Control-Allow-Origin" not in late_preflight.headers
 
         admin = registry.register(session_uid="admin")
         protected = await client.post(
@@ -302,6 +313,30 @@ async def test_cancel_uses_only_registered_scope_without_sql(
     finally:
         event.remove(engine, "before_cursor_execute", record_sql)
     assert statements == []
+
+
+async def test_cancel_rechecks_generation_after_rate_limit(app, client, monkeypatch):
+    registry = app.state.generation_registry
+    generation = registry.register(
+        session_uid="visitor", visitor_scope=VisitorScope("project", "widget", ORIGIN)
+    )
+    uid = generation.generation_uid
+
+    async def finish_while_waiting(*, ip, project_uid, cancel):
+        assert cancel and project_uid == "project"
+        registry.unregister(uid)
+
+    monkeypatch.setattr(
+        app.state.visitor_rate_limiter, "check_request", finish_while_waiting
+    )
+    response = await client.post(
+        f"/visitor/project/project/widget/widget/generation/{uid}/cancel",
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
+    assert response.json()["cancelled"] is False
+    assert not generation.cancel_event.is_set()
 
 
 @pytest.mark.parametrize("partial", ["", "already sent"])
@@ -354,10 +389,6 @@ async def test_cancel_while_paused_with_all_question_limits_reached(
         cancel = await client.post(first + path, headers=HEADERS)
         assert cancel.json()["cancelled"] is True
         assert cancel.headers["Access-Control-Allow-Origin"] == ORIGIN
-        limited = await client.post(first + path, headers=HEADERS)
-        assert limited.status_code == 429 and limited.json()["code"] == "rate_limited"
-        assert limited.headers["Access-Control-Allow-Origin"] == ORIGIN
-        assert int(limited.headers["Retry-After"]) > 0
         response = await asyncio.wait_for(request, timeout=2)
     finally:
         if not request.done():

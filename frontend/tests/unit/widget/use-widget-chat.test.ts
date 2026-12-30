@@ -207,4 +207,77 @@ describe("useWidgetChat", () => {
       status: "cancelled",
     });
   });
+
+  it.each(["回答已完成", "已切换到新会话"])(
+    "%s 时忽略旧取消请求的迟到异常",
+    async (scenario) => {
+      let rejectCancel!: (error: Error) => void;
+      let finish!: () => void;
+      let endStream!: () => void;
+      const answerReady = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const streamClosed = new Promise<void>((resolve) => {
+        endStream = resolve;
+      });
+      const service = {
+        stream: vi.fn().mockImplementation(async ({ message: question }) =>
+          (async function* () {
+            yield {
+              event: "generation_start",
+              sessionUid: `session-${question}`,
+              generationUid: `generation-${question}`,
+              userMessage: message("user", "user", question, 1),
+              assistantMessage: message("assistant", "assistant", "", 2),
+            };
+            await answerReady;
+            yield {
+              event: "message_done",
+              message: message("assistant", "assistant", "Done", 2),
+            };
+            // 终态已到达，旧流的 finally 仍未清空生成 ID
+            await streamClosed;
+          })(),
+        ),
+        cancel: vi.fn().mockImplementation(
+          () =>
+            new Promise<boolean>((_, reject) => {
+              rejectCancel = reject;
+            }),
+        ),
+      };
+      vi.mocked(createWidgetChatService).mockReturnValue(service);
+      const chat = useWidgetChat({
+        apiBaseUrl: "https://api.example.com",
+        projectUid: "project-1",
+        widgetUid: "widget-1",
+      });
+      chat.draft.value = "old";
+      const pending = [chat.sendMessage()];
+      await vi.waitFor(() => expect(chat.phase.value).toBe("thinking"));
+      const stopping = chat.cancelGeneration();
+      expect(service.cancel).toHaveBeenCalledWith("generation-old");
+
+      if (scenario === "回答已完成") {
+        finish();
+        await vi.waitFor(() => expect(chat.phase.value).toBe("idle"));
+      } else {
+        chat.startNewChat();
+        chat.draft.value = "new";
+        pending.push(chat.sendMessage());
+        await vi.waitFor(() => expect(chat.phase.value).toBe("thinking"));
+      }
+      rejectCancel(new TypeError("Failed to fetch"));
+      await stopping;
+      expect(chat.phase.value).toBe(
+        scenario === "回答已完成" ? "idle" : "thinking",
+      );
+      expect(chat.errorMessage.value).toBeNull();
+      expect(service.cancel).toHaveBeenCalledTimes(1);
+
+      finish();
+      endStream();
+      await Promise.all(pending);
+    },
+  );
 });

@@ -132,13 +132,24 @@ export function useWidgetChat(options: UseWidgetChatOptions) {
 
   /** 取消生成 */
   async function cancelGeneration() {
-    if (!generationUid.value || !isBusy.value) return;
+    const uid = generationUid.value;
+    const previousPhase = phase.value;
+    if (!uid || !isBusy.value || previousPhase === "cancelling") return;
+    const epoch = requestEpoch;
     phase.value = "cancelling";
     try {
-      await createService().cancel(generationUid.value);
+      await createService().cancel(uid);
     } catch (error) {
+      // 迟到的取消结果不能覆盖流终态或新会话
+      if (
+        epoch !== requestEpoch ||
+        generationUid.value !== uid ||
+        phase.value !== "cancelling"
+      ) {
+        return;
+      }
       errorMessage.value = visitorErrorMessage(error);
-      phase.value = "streaming";
+      phase.value = previousPhase;
     }
   }
 
@@ -149,7 +160,7 @@ export function useWidgetChat(options: UseWidgetChatOptions) {
     controller?.abort(); // 强制中断连接
     controller = null;
 
-    if (oldGenerationUid) {
+    if (oldGenerationUid && phase.value !== "cancelling") {
       // 最大努力通知后端关闭流式
       void createService()
         .cancel(oldGenerationUid)

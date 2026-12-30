@@ -36,7 +36,6 @@ from app.core.exceptions import (
     VisitorRateLimitError,
 )
 from app.core.constants import ChatSessionType, SearchMode
-from app.utils import normalize_origin
 
 
 router = APIRouter()
@@ -111,41 +110,13 @@ VisitorStreamProjectDeps = Annotated[Project, Depends(valid_visitor_stream_proje
 async def valid_visitor_widget(
     request: Request,
     project_uid: Annotated[str, Path(..., description="Project UID")],
-    session_factory: SessionFactoryDeps,
     widget_uid: Annotated[str, Path(..., description="Widget UID")],
 ) -> VisitorScope:
-    """验证 visitor 请求中的 widget 是否属于 project 且允许当前 Origin"""
-    async with session_factory() as session:
-        widget = await ProjectCRUD(session).get_visitor_widget(
-            project_uid=project_uid, widget_uid=widget_uid
-        )
-
-    if not widget:
-        raise HTTPException(status_code=404, detail="Project widget not found")
-
-    if not widget.is_enabled:
-        # 判断 widget 是否启用
-        raise HTTPException(status_code=403, detail="Project widget is disabled")
-
-    if _request_origin(request) != widget.site_origin:
-        raise HTTPException(
-            status_code=403, detail="Origin is not allowed for this widget"
-        )
-    return VisitorScope(
-        project_uid=project_uid, widget_uid=widget_uid, origin=widget.site_origin
-    )
-
-
-def _request_origin(request: Request) -> str:
-    """CORS 只约束浏览器读取响应，实际操作前仍需检查来源"""
-    origin = request.headers.get("origin")
-    if not origin:
-        raise HTTPException(status_code=403, detail="Origin header is required")
-
-    try:
-        return normalize_origin(origin)
-    except ValueError as exc:
-        raise HTTPException(status_code=403, detail="Invalid Origin header") from exc
+    """提问必须取得本次请求已验证的 Widget 快照"""
+    visitor = getattr(request.state, "visitor_scope", None)
+    if visitor is None:
+        raise HTTPException(status_code=403, detail="Widget origin was not verified")
+    return visitor
 
 
 VisitorScopeDeps = Annotated[VisitorScope, Depends(valid_visitor_widget)]
@@ -369,17 +340,13 @@ async def cancel_visitor_generation(
     widget_uid: Annotated[str, Path(..., description="Widget UID")],
 ):
     """取消 visitor 侧活跃 LLM 生成；已结束时幂等 no-op"""
-    origin = _request_origin(request)
-    scope = generation_registry.cancel_scope(generation_uid, project_uid, widget_uid)
-    if scope and origin != scope.origin:
-        raise HTTPException(
-            status_code=403, detail="Origin is not allowed for this widget"
-        )
+    scope: VisitorScope | None = getattr(request.state, "visitor_scope", None)
     await rate_limiter.check_request(
         ip=client_ip or "unknown",
-        project_uid=scope.project_uid if scope else None,
+        project_uid=project_uid if scope else None,
         cancel=True,
     )
+    # 限流等待期间任务可能已经注销，设置停止信号前由注册表复核
     return VisitorChatCancelResponse(
         widget_uid=widget_uid,
         generation_uid=generation_uid,

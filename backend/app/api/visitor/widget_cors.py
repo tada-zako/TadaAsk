@@ -1,26 +1,21 @@
-import functools
 import re
-
 from collections.abc import Callable
+
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import PlainTextResponse, Response
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-from loguru import logger
 
 from app.crud import ProjectCRUD
-from app.services.chat.generation_registry import GenerationRegistry
+from app.services.chat.generation_registry import GenerationRegistry, VisitorScope
 from app.utils import normalize_origin
 
 
 class WidgetScopedCORSMiddleware:
-    """
-    visitor 侧 widget 请求 API 的 widget scoped CORS 中间件；
+    """为访客提问、取消及预检统一校验来源，校验结果仅在本次请求内有效"""
 
-    处理访客提问、取消及其预检请求
-    """
-
-    # 路径匹配正则
     _path_pattern = re.compile(
         r"^/visitor/project/(?P<project_uid>[^/]+)/widget/"
         r"(?P<widget_uid>[^/]+)/(?:chat/stream|generation/(?P<generation_uid>[^/]+)/cancel)/?$"
@@ -38,172 +33,115 @@ class WidgetScopedCORSMiddleware:
         self.generation_registry = generation_registry
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """中间件入口函数，处理 CORS 逻辑"""
-        # logger.debug(f"触发 custom middleware 处理: {scope.get('path')}")
-        if scope["type"] != "http":  # 只处理 HTTP 请求
+        if scope["type"] != "http" or not (
+            match := self._path_pattern.match(scope["path"])
+        ):
             await self.app(scope, receive, send)
             return
 
-        # 匹配请求路径
-        match = self._path_pattern.match(scope.get("path", ""))
-        if not match:
-            await self.app(scope, receive, send)
-            return
-
-        method = scope["method"]
         headers = Headers(scope=scope)
         origin = headers.get("origin")
-
-        if not origin:
+        preflight = (
+            scope["method"] == "OPTIONS" and "access-control-request-method" in headers
+        )
+        if scope["method"] != "POST" and not preflight:
             await self.app(scope, receive, send)
             return
 
-        # 处理预检请求
-        if method == "OPTIONS" and "access-control-request-method" in headers:
-            response = await self.preflight_response(
-                match=match,
-                request_headers=headers,
-            )
+        try:
+            visitor = await self._resolve_scope(match, origin)
+        except HTTPException as exc:
+            if not preflight:
+                response = JSONResponse(
+                    {"detail": exc.detail},
+                    status_code=exc.status_code,
+                    headers={"Vary": "Origin"},
+                )
+                await response(scope, receive, send)
+                return
+            visitor = None
+
+        if preflight:
+            response = self._preflight_response(headers, allowed=visitor is not None)
             await response(scope, receive, send)
             return
 
-        await self.simple_response(
-            scope, receive, send, request_headers=headers, match=match
-        )
+        scope.setdefault("state", {})["visitor_scope"] = visitor
 
-    async def _is_allowed_origin(
-        self,
-        *,
-        project_uid: str,
-        widget_uid: str,
-        generation_uid: str | None,
-        request_origin: str,
-    ) -> bool:
-        """解析请求 origin，判断是否允许"""
+        async def send_with_cors(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                response_headers.add_vary_header("Origin")
+                if visitor is not None and origin:
+                    response_headers["Access-Control-Allow-Origin"] = origin
+                    response_headers["Access-Control-Expose-Headers"] = (
+                        "Retry-After, X-Request-ID"
+                    )
+            await send(message)
+
+        await self.app(scope, receive, send_with_cors)
+
+    async def _resolve_scope(
+        self, match: re.Match[str], origin: str | None
+    ) -> VisitorScope | None:
+        """仅无法归属的取消请求返回空结果，允许接口按 IP 限流后幂等结束"""
+        if not origin:
+            raise HTTPException(403, "Origin header is required")
         try:
-            # 标准化 origin
-            normalized_origin = normalize_origin(request_origin)
-        except ValueError:
-            return False
+            normalized = normalize_origin(origin)
+        except ValueError as exc:
+            raise HTTPException(403, "Invalid Origin header") from exc
 
+        project_uid, widget_uid, generation_uid = match.groups()
         if generation_uid is not None:
-            scope = self.generation_registry().cancel_scope(
-                generation_uid, project_uid, widget_uid
-            )
-            return scope is not None and scope.origin == normalized_origin
+            generation = self.generation_registry().get(generation_uid)
+            visitor = generation.visitor_scope if generation else None
+            if (
+                visitor is None
+                or visitor.project_uid != project_uid
+                or visitor.widget_uid != widget_uid
+            ):
+                return None
+        else:
+            async with self.session_factory() as session:
+                widget = await ProjectCRUD(session).get_visitor_widget(
+                    project_uid=project_uid, widget_uid=widget_uid
+                )
+            if widget is None:
+                raise HTTPException(404, "Project widget not found")
+            if not widget.is_enabled:
+                raise HTTPException(403, "Project widget is disabled")
+            visitor = VisitorScope(project_uid, widget_uid, widget.site_origin)
+            logger.bind(
+                event="security.widget_origin.checked",
+                project_uid=project_uid,
+                widget_uid=widget_uid,
+                origin_allowed=visitor.origin == normalized,
+            ).debug("Widget origin checked")
 
-        # 仅新提问需要读取当前部署配置
-        async with self.session_factory() as session:
-            widget = await ProjectCRUD(session).get_visitor_widget(
-                project_uid=project_uid, widget_uid=widget_uid
-            )
+        if visitor.origin != normalized:
+            raise HTTPException(403, "Origin is not allowed for this widget")
+        return visitor
 
-        is_allowed = (
-            widget is not None
-            and widget.is_enabled
-            and widget.site_origin == normalized_origin
-        )
-        logger.bind(
-            event="security.widget_origin.checked",
-            project_uid=project_uid,
-            widget_uid=widget_uid,
-            origin_allowed=is_allowed,
-        ).debug("Widget origin checked")
-        return is_allowed
-
-    async def preflight_response(
-        self, *, match: re.Match, request_headers: Headers
-    ) -> Response:
-        """预检查请求响应"""
-        # 解析请求头
-        requested_origin = request_headers["origin"]
-        requested_headers = request_headers.get("access-control-request-headers")
-
-        preflight_headers = {
+    @staticmethod
+    def _preflight_response(headers: Headers, *, allowed: bool) -> Response:
+        response_headers = {
             "Access-Control-Allow-Methods": "POST, OPTIONS",
             "Access-Control-Max-Age": "600",
             "Vary": "Origin",
         }
-        failures: list[str] = []
-
-        # 检查 origin 是否允许
-        if request_headers["access-control-request-method"] != "POST":
+        failures = []
+        if headers["access-control-request-method"] != "POST":
             failures.append("method")
-        if await self._is_allowed_origin(
-            project_uid=match.group("project_uid"),
-            widget_uid=match.group("widget_uid"),
-            generation_uid=match.group("generation_uid"),
-            request_origin=requested_origin,
-        ):
-            # logger.debug("preflight 请求 CORS 通过")
-            preflight_headers["Access-Control-Allow-Origin"] = requested_origin
-        else:
+        if not allowed:
             failures.append("origin")
-
-        # 处理 Access-Control-Allow-Headers
-        if requested_headers is not None:
-            preflight_headers["Access-Control-Allow-Headers"] = requested_headers
-
         if failures:
-            # 失败响应
-            # logger.debug("preflight 请求 CORS 失败")
-            failure_text = "Disallowed CORS " + ", ".join(failures)
             return PlainTextResponse(
-                failure_text, status_code=400, headers=preflight_headers
+                "Disallowed CORS " + ", ".join(failures),
+                status_code=400,
+                headers=response_headers,
             )
-
-        return Response(status_code=204, headers=preflight_headers)
-
-    async def simple_response(
-        self,
-        scope: Scope,
-        receive: Receive,
-        send: Send,
-        request_headers: Headers,
-        match: re.Match,
-    ) -> None:
-        """
-        简单响应，处理非预检请求
-        复用 CORSMiddleware 实现
-        """
-        # 提前查询 DB，避免在底层 send 管道中执行慢速 IO
-        requested_origin = request_headers.get("origin", "")
-        is_allowed = await self._is_allowed_origin(
-            project_uid=match.group("project_uid"),
-            widget_uid=match.group("widget_uid"),
-            generation_uid=match.group("generation_uid"),
-            request_origin=requested_origin,
-        )
-
-        send = functools.partial(
-            self.send,
-            send=send,
-            requested_origin=requested_origin,
-            is_allowed=is_allowed,
-        )
-        await self.app(scope, receive, send)
-
-    async def send(
-        self, message: Message, send: Send, requested_origin: str, is_allowed: bool
-    ) -> None:
-        if message["type"] != "http.response.start":
-            await send(message)
-            return
-
-        message.setdefault("headers", [])
-        headers = MutableHeaders(scope=message)
-
-        if is_allowed:
-            self.allow_explicit_origin(headers, requested_origin)
-        else:
-            # Vary: Origin 响应头，防止 CDN 错误缓存
-            headers.add_vary_header("Origin")
-
-        # 继续发送响应
-        await send(message)
-
-    @staticmethod
-    def allow_explicit_origin(headers: MutableHeaders, origin: str) -> None:
-        headers["Access-Control-Allow-Origin"] = origin
-        headers["Access-Control-Expose-Headers"] = "Retry-After, X-Request-ID"
-        headers.add_vary_header("Origin")
+        response_headers["Access-Control-Allow-Origin"] = headers["origin"]
+        if requested := headers.get("access-control-request-headers"):
+            response_headers["Access-Control-Allow-Headers"] = requested
+        return Response(status_code=204, headers=response_headers)
