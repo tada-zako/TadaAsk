@@ -1,13 +1,16 @@
 import asyncio
 import time
 import uuid
+from collections.abc import Awaitable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import AsyncGenerator
 
+from anyio import CancelScope
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .generation_registry import GenerationRegistry, VisitorScope
+from .generation_registry import GenerationRegistry, GenerationStopped, VisitorScope
 from .context_builder import ContextBuilder
 from .compaction_service import CompactionService
 from ..search import RAGRetrievalService
@@ -53,6 +56,48 @@ from app.core.constants import (
 
 SESSION_TITLE_MAX_CHARS = 50
 SESSION_TITLE_FALLBACK = "New chat"
+
+
+class _ProviderStream(AsyncExitStack):
+    """为建连和逐块读取复用同一个停止信号，由 Provider 的上下文统一关流"""
+
+    def __init__(self, cancel_event: asyncio.Event):
+        super().__init__()
+        self.stopped = asyncio.create_task(cancel_event.wait())
+
+    async def wait_for[T](self, operation: Awaitable[T]) -> T:
+        pending = asyncio.ensure_future(operation)
+        try:
+            await asyncio.wait(
+                (pending, self.stopped), return_when=asyncio.FIRST_COMPLETED
+            )
+            if self.stopped.done():
+                raise GenerationStopped
+        except BaseException:
+            # FastAPI 断连会在每个等待点再次取消，必须让 SDK 完成读取任务的 finally
+            with CancelScope(shield=True):
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            raise
+        return pending.result()
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        with CancelScope(shield=True):
+            self.stopped.cancel()
+            try:
+                return await super().__aexit__(exc_type, exc, traceback)
+            except Exception as close_error:
+                if not isinstance(
+                    exc, (GenerationStopped, asyncio.CancelledError, GeneratorExit)
+                ):
+                    raise
+                # 清理异常不能覆盖原本的取消或断连，更不能向已断开的客户端写错误事件
+                logger.bind(error_type=type(close_error).__name__).warning(
+                    "Failed to close cancelled provider stream"
+                )
+                return False
+            finally:
+                await asyncio.gather(self.stopped, return_exceptions=True)
 
 
 @dataclass
@@ -538,6 +583,7 @@ class ChatOrchestratorService:
         # 1.2.4 预备参数
         generation = None
         stream_response: StreamedResponse | None = None
+        emitted_chars = 0
         generation_started_at = time.perf_counter()
         generation_log = logger.bind(chat_session_uid=chat_session.uid)
         try:
@@ -564,6 +610,7 @@ class ChatOrchestratorService:
             )
 
             # 2.1 预构建对话上下文
+            generation.check_cancelled()
             compaction_message, recent_messages = await self._prepare_chat_context(
                 chat_session=chat_session,
                 current_message=user_message,
@@ -574,6 +621,7 @@ class ChatOrchestratorService:
                 token_budget=token_budget,
             )
 
+            generation.check_cancelled()
             rag_result: RAGRetrievalResult | None = None
             if rag_plugin:
                 # 2.2 调用 RAG 服务
@@ -586,6 +634,7 @@ class ChatOrchestratorService:
                 )
 
                 # 2.2.1 RAG 检索结果写库
+                generation.check_cancelled()
                 await self._update_assistant_message(
                     chat_session_id=chat_session.id,
                     assistant_message_id=assistant_message.id,
@@ -593,28 +642,14 @@ class ChatOrchestratorService:
                 )
 
                 # snapshot 必须先于文本 delta 到达，前端才能在流式阶段解析 citation。
+                generation.check_cancelled()
                 yield RAGReadyData(
                     message_uid=assistant_message.uid,
                     rag_snapshot=rag_result.snapshot,
                 )
 
-            # generation 在上下文构建/RAG 检索期间也可能被用户取消。
-            if generation.cancel_event.is_set():
-                generation_log.bind(
-                    event="chat.generation.cancelled",
-                    duration_ms=round(
-                        (time.perf_counter() - generation_started_at) * 1000,
-                        3,
-                    ),
-                ).info("Chat generation cancelled during context preparation")
-                yield TextDeltaData(
-                    event="cancelled",
-                    message_uid=assistant_message.uid,
-                    delta="",
-                )
-                return
-
             # 2.3 构建对话上下文
+            generation.check_cancelled()
             context = self.context_builder.build_chat_context(
                 system_prompt=system_prompt,
                 compaction_message=compaction_message,
@@ -624,40 +659,22 @@ class ChatOrchestratorService:
                 token_budget=token_budget,
             )
 
-            # 3. 调用 TextCompleter 进行文本生成
-            async with completer.stream_chat(
-                messages=context, model_settings=model_settings
-            ) as response:
-                stream_response = response
-
-                async for chunk in stream_response:
-                    # 3.1 监听生成取消事件
-                    if generation.cancel_event.is_set():
-                        await stream_response.cancel()
-
-                        # 更新 Assistant 消息内容和 RAG 快照
-                        final_message = stream_response.text
-                        await self._update_assistant_message(
-                            chat_session_id=chat_session.id,
-                            assistant_message_id=assistant_message.id,
-                            new_message=final_message,
-                        )
-
-                        generation_log.bind(
-                            event="chat.generation.cancelled",
-                            duration_ms=round(
-                                (time.perf_counter() - generation_started_at) * 1000,
-                                3,
-                            ),
-                        ).info("Chat generation cancelled during provider stream")
-                        yield TextDeltaData(
-                            event="cancelled",
-                            message_uid=assistant_message.uid,
-                            delta=chunk,
-                        )
-                        return
-
-                    # 3.2 正常生成中；yield 文本增量事件
+            # 3. 先登记关流责任，即使建连与取消同时完成也由 Provider 上下文统一关流
+            async with _ProviderStream(generation.cancel_event) as stack:
+                upstream = completer.stream_chat(
+                    messages=context, model_settings=model_settings
+                )
+                stream_response = await stack.wait_for(
+                    stack.enter_async_context(upstream)
+                )
+                chunks = aiter(stream_response)
+                while True:
+                    generation.check_cancelled()
+                    chunk = await stack.wait_for(anext(chunks, None))
+                    generation.check_cancelled()
+                    if chunk is None:
+                        break
+                    emitted_chars += len(chunk)
                     yield TextDeltaData(
                         event="delta",
                         message_uid=assistant_message.uid,
@@ -665,6 +682,7 @@ class ChatOrchestratorService:
                     )
 
             # 4 生成完成；更新数据库并 yield 事件
+            generation.check_cancelled()
             final_message = stream_response.text
             updated_message = await self._update_assistant_message(
                 chat_session_id=chat_session.id,
@@ -683,32 +701,40 @@ class ChatOrchestratorService:
 
             # 4.0 TODO: 统计 token 用量，更新数据库中的消息记录
 
-        except asyncio.CancelledError:
-            # HTTP/SSE Task 取消与用户主动设置 cancel_event 语义不同：
-            # 这里只做必要的部分结果持久化，不再向已经断开的连接 yield 事件。
-            final_message = stream_response.text if stream_response else ""
-            if final_message:
+        except (GenerationStopped, asyncio.CancelledError) as exc:
+            # 读取与取消同时完成时，缓冲区可能含有尚未发送的文本
+            if stream_response is not None:
+                stream_response.mark_interrupted()
+            if stream_response and emitted_chars:
                 try:
-                    await self._update_assistant_message(
-                        chat_session_id=chat_session.id,
-                        assistant_message_id=assistant_message.id,
-                        new_message=final_message,
-                    )
+                    with CancelScope(shield=True):
+                        await self._update_assistant_message(
+                            chat_session_id=chat_session.id,
+                            assistant_message_id=assistant_message.id,
+                            new_message=stream_response.text[:emitted_chars],
+                        )
                 except Exception as cleanup_exc:
                     generation_log.bind(
                         event="chat.generation.cancel_cleanup_failed",
                     ).opt(exception=cleanup_exc).warning(
-                        "Failed to persist partial chat output after task cancellation"
+                        "Failed to persist partial chat output after cancellation"
                     )
 
+            disconnected = isinstance(exc, asyncio.CancelledError)
             generation_log.bind(
-                event="chat.generation.task_cancelled",
+                event="chat.generation.task_cancelled"
+                if disconnected
+                else "chat.generation.cancelled",
                 duration_ms=round(
-                    (time.perf_counter() - generation_started_at) * 1000,
-                    3,
+                    (time.perf_counter() - generation_started_at) * 1000, 3
                 ),
-            ).info("Chat generation task cancelled")
-            raise
+            ).info("Chat generation cancelled")
+            if disconnected:
+                raise
+            yield TextDeltaData(
+                event="cancelled", message_uid=assistant_message.uid, delta=""
+            )
+            return
 
         except Exception as e:
             # 4.2 生成过程中发生错误

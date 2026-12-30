@@ -257,7 +257,11 @@ class GeminiModel:
             contents=contents,
         )
 
-        yield GeminiStreamedResponse(response=response)
+        stream = GeminiStreamedResponse(response=response)
+        try:
+            yield stream
+        finally:
+            await stream.close_stream()
 
     async def complete_structured(
         self,

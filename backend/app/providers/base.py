@@ -350,13 +350,17 @@ class StreamedResponse(ABC):
         raise NotImplementedError()
         yield
 
+    def mark_interrupted(self) -> None:
+        """标记中断状态，交由持有流的上下文关闭连接"""
+        self._cancelled = True
+
     async def cancel(self) -> None:
         """
         取消流式响应输出；确保底层 client 连接正确关闭
         """
         if self._cancelled:
             return
-        self._cancelled = True
+        self.mark_interrupted()
         await self.close_stream()
 
     async def close_stream(self) -> None:

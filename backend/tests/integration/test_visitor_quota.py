@@ -1,7 +1,10 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import event, func, select
@@ -23,6 +26,9 @@ from app.db.models import (
     VisitorDailyRequest,
 )
 from app.services.chat.generation_registry import VisitorScope
+from app.providers.adapters.openai_compatible.standard import (
+    StandardOpenAICompatibleModel,
+)
 from app.services.visitor_quota import VisitorQuota
 from tests.helpers import FakeCompleter, FakeStreamedResponse
 
@@ -298,22 +304,33 @@ async def test_cancel_uses_only_registered_scope_without_sql(
     assert statements == []
 
 
+@pytest.mark.parametrize("partial", ["", "already sent"])
 async def test_cancel_while_paused_with_all_question_limits_reached(
-    app, client, visitor, monkeypatch
+    app, client, visitor, monkeypatch, db_session, partial
 ):
-    _, first, second = visitor
+    fake, first, second = visitor
     registry = app.state.generation_registry
     app.state.visitor_rate_limiter.enabled = True
     app.state.visitor_rate_limiter.ip_per_minute = 2
     started = asyncio.Event()
-    resume = asyncio.Event()
+    interrupted = asyncio.Event()
+    closed = []
 
     async def delayed_chunks(self):
+        if partial:
+            self._text_buffer.append(partial)
+            yield partial
         started.set()
-        await resume.wait()
-        yield "answer"
+        try:
+            await asyncio.Event().wait()
+        finally:
+            interrupted.set()
+
+    async def close_stream(self):
+        closed.append(interrupted.is_set())
 
     monkeypatch.setattr(FakeStreamedResponse, "_get_stream_iter", delayed_chunks)
+    monkeypatch.setattr(FakeStreamedResponse, "close_stream", close_stream)
     request = asyncio.create_task(
         client.post(first + "/chat/stream", headers=HEADERS, json=QUESTION)
     )
@@ -341,12 +358,24 @@ async def test_cancel_while_paused_with_all_question_limits_reached(
         assert limited.status_code == 429 and limited.json()["code"] == "rate_limited"
         assert limited.headers["Access-Control-Allow-Origin"] == ORIGIN
         assert int(limited.headers["Retry-After"]) > 0
+        response = await asyncio.wait_for(request, timeout=2)
     finally:
-        resume.set()
-        response = await request
-    assert "event: cancelled" in response.text
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+    assert closed == [True]
+    assert fake.last_stream.get().state == "interrupted"
+    assert response.text.count("event: cancelled") == 1
+    assert response.text.count("event: delta") == int(bool(partial))
+    assert "event: error" not in response.text
     assert "event: message_done" not in response.text
+    saved = await db_session.scalar(
+        select(ChatMessage.message).where(ChatMessage.role == ChatMessageRole.ASSISTANT)
+    )
+    assert saved == partial
     assert registry.get(uid) is None
+    assert not app.state.visitor_rate_limiter._active_ip
+    assert not app.state.visitor_rate_limiter._active_project
     app.state.visitor_rate_limiter.enabled = False
     admin = registry.register(session_uid="admin")
     for target in (uid, admin.generation_uid):
@@ -355,3 +384,126 @@ async def test_cancel_while_paused_with_all_question_limits_reached(
         )
         assert result.json()["cancelled"] is False
     assert not admin.cancel_event.is_set()
+
+
+async def test_cancel_interrupts_provider_connection(app, client, visitor, monkeypatch):
+    fake, first, _ = visitor
+    opening = asyncio.Event()
+    stopped = asyncio.Event()
+
+    @asynccontextmanager
+    async def blocked_connection(**kwargs):
+        opening.set()
+        try:
+            await asyncio.Event().wait()
+            yield
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(fake, "stream_chat", blocked_connection)
+    request = asyncio.create_task(
+        client.post(first + "/chat/stream", headers=HEADERS, json=QUESTION)
+    )
+    try:
+        await asyncio.wait_for(opening.wait(), timeout=5)
+        (uid,) = app.state.generation_registry._registry
+        cancel = await client.post(first + f"/generation/{uid}/cancel", headers=HEADERS)
+        assert cancel.json()["cancelled"] is True
+        response = await asyncio.wait_for(request, timeout=2)
+        assert response.text.count("event: cancelled") == 1
+        assert "event: message_done" not in response.text
+        assert stopped.is_set()
+        assert not app.state.generation_registry._registry
+    finally:
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_blocked_sdk_stream_closes_on_cancel_or_disconnect(
+    app, client, visitor, monkeypatch, disconnect
+):
+    fake, first, _ = visitor
+    app.state.visitor_rate_limiter.enabled = True
+    reading = asyncio.Event()
+    disconnected = asyncio.Event()
+    closed = []
+    sent = []
+
+    class BlockedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            reading.set()
+            await asyncio.Event().wait()
+            yield b""
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            closed.append(True)
+
+    def handler(request):
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=BlockedStream()
+        )
+
+    model = StandardOpenAICompatibleModel(
+        model_perf="fake-model",
+        provider_name="custom",
+        api_key="test-key",
+        base_url="https://mock.test/v1",
+    )
+    await model._client.close()
+    model._client = AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://mock.test/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(fake, "stream_chat", model.stream_chat)
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            sent.append(message.get("body", b""))
+
+    incoming = [{"type": "http.request", "body": b'{"message":"hello"}'}]
+
+    async def receive():
+        if incoming:
+            return incoming.pop()
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": first + "/chat/stream",
+        "query_string": b"",
+        "client": ("192.0.2.1", 1234),
+        "headers": [
+            (b"origin", ORIGIN.encode()),
+            (b"content-type", b"application/json"),
+        ],
+    }
+    request = asyncio.create_task(app(scope, receive, send))
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        (uid,) = app.state.generation_registry._registry
+        if disconnect:
+            disconnected.set()
+        else:
+            cancel = await client.post(
+                first + f"/generation/{uid}/cancel", headers=HEADERS
+            )
+            assert cancel.json()["cancelled"] is True
+        await asyncio.wait_for(request, timeout=2)
+        assert closed == [True]
+        assert not app.state.generation_registry._registry
+        assert not app.state.visitor_rate_limiter._active_ip
+        assert not app.state.visitor_rate_limiter._active_project
+        body = b"".join(sent)
+        assert body.count(b"event: cancelled") == int(not disconnect)
+        assert b"event: message_done" not in body and b"event: error" not in body
+    finally:
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        await model._client.close()

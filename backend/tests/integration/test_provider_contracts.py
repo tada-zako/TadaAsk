@@ -207,6 +207,33 @@ async def test_openai_compatible_mock_transport_streams_usage_and_propagates_err
         await model._client.close()
 
 
+async def test_gemini_context_closes_stream_when_consumer_stops(monkeypatch):
+    closed = []
+
+    async def chunks():
+        try:
+            yield SimpleNamespace(text="answer", usage_metadata=None)
+            yield SimpleNamespace(text="unused", usage_metadata=None)
+        finally:
+            closed.append(True)
+
+    async def open_stream(**kwargs):
+        return chunks()
+
+    models = SimpleNamespace(generate_content_stream=open_stream)
+    client = SimpleNamespace(aio=SimpleNamespace(models=models))
+    monkeypatch.setattr(
+        "app.providers.adapters.gemini.genai.Client", lambda **kwargs: client
+    )
+    model = GeminiModel(model_perf="gemini", api_key="test-key")
+    async with model.stream_chat(
+        messages=[Message(ChatMessageRole.USER, "hello")],
+        model_settings=ModelSettings.for_compaction(),
+    ) as stream:
+        assert await anext(aiter(stream)) == "answer"
+    assert closed == [True]
+
+
 def test_anthropic_and_gemini_special_message_mappings() -> None:
     messages = [
         Message(ChatMessageRole.SYSTEM, "rules"),

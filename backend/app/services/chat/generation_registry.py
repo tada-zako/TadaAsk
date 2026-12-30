@@ -5,6 +5,10 @@ import uuid
 from app.utils import TTLCache
 
 
+class GenerationStopped(Exception):
+    """用户主动停止生成，区别于连接断开导致的任务取消"""
+
+
 @dataclass(frozen=True)
 class VisitorScope:
     project_uid: str
@@ -21,6 +25,10 @@ class ActiveGeneration:
     message_uid: str | None
     cancel_event: asyncio.Event
     visitor_scope: VisitorScope | None
+
+    def check_cancelled(self) -> None:
+        if self.cancel_event.is_set():
+            raise GenerationStopped
 
 
 class GenerationRegistry:
