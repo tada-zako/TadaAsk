@@ -2,7 +2,7 @@
 
 **执行目标**　让个人维护者能暂停访客问答，按日限制匿名访客的提问次数，并给这台 TadaAsk 的全部在线模型调用设一笔人民币日预算。访客继续使用正常的带引用问答，管理员可以核对费用。默认自托管安装维持原有问答和模型配置。取消接口的来源与归属校验对所有部署生效。
 
-基线为 `main@c4df5633`。从 [PROGRESS.md](PROGRESS.md) 确认接手位置，再按本文件执行。除“现状”外，下面的字段、表名、流程和参数都是待实现的设计。数值用于隔离验证，尚未批准实际消费。
+基线为 `main@c4df5633`。从 [PROGRESS.md](PROGRESS.md) 确认接手位置，再按本文件执行。L2.1 和 L2.4 的取消路径已在本地实现，其余设计按交接记录推进。数值用于隔离验证，尚未批准实际消费。
 
 ## 范围与实施顺序
 
@@ -39,13 +39,13 @@
 
 ## L2.1 暂停与每日访客次数
 
-**现状。** [限流器](../../backend/app/core/rate_limit.py) 已有按 IP、项目和组合键的分钟/小时滑动窗口及活跃流租约，重启后消失。[访客入口](../../backend/app/api/visitor/endpoints/chat.py) 已校验项目、模型、Widget、Origin 和消息长度。取消却复用了提问的短期限流。`VisitorChatRequest` 仅带消息和可选会话标识，库里的 `visitor_id` 不能当作已验证用户。
+**现状。** [限流器](../../backend/app/core/rate_limit.py) 已有按 IP、项目和组合键的分钟/小时滑动窗口及活跃流租约，重启后消失。[访客入口](../../backend/app/api/visitor/endpoints/chat.py) 已校验项目、模型、Widget、Origin 和消息长度。取消独立使用分钟窗口。`VisitorChatRequest` 仅带消息和可选会话标识，库里的 `visitor_id` 不能当作已验证用户。
 
 ### 准入和暂停
 
 1. 保留现有字符上限、内存防刷与并发租约。把日次数检查挂到 **stream 独有的开流前依赖**。该依赖须依赖全部前置校验和租约，避免在后续依赖仍可能拒绝时扣次数。显式组织依赖顺序，避免在 SSE 生成器内才返回 HTTP 错误，亦避免在依赖装配阶段发起模型请求。仅向已验证来源返回具体停用原因。
 2. 全局暂停在有效 Widget 的正常 CORS 范围内返回 `503 visitor_paused`，不新建会话、不做检索、不调用模型。在途回答可完成或被取消。单个 Widget 的永久禁用继续用现有控制台开关。禁用会影响 CORS，不能用它模拟一个访客能读到的维护提示。紧急停新流可在外层代理立即处理。
-3. 从第一步起把 cancel 与提问配额拆开。给 cancel 独立的短时防刷计数，不能更新或依赖提问窗口、日次数、金额或流租约。作用域和跨域细节见 [L2.4](#l24)，未完成前不开放公网。
+3. Cancel 使用独立的短时防刷计数，不能更新或依赖提问窗口、日次数、金额或流租约。实际 POST 和预检都从内存核对开流时的身份范围，无数据库访问。见 [L2.4](#l24)。
 
 ### 匿名访客口径
 
@@ -201,10 +201,28 @@ input  = min(window - output, 已配置的部署输入上限)
 
 ### 取消不能依赖提问额度
 
-1. 当前访客 cancel 按 `generation_uid` 直接取消并返回通配跨域头。[Widget CORS](../../backend/app/api/visitor/widget_cors.py) 目前只匹配 stream。将两条路径及其预检都纳入相同的来源策略，删除通配头。对实际 POST 单独校验项目、Widget 归属、启用状态与规范化 Origin。仅禁止浏览器读响应无法阻止取消发生。
-2. 分离来源校验和新提问所需的 Provider、检索与额度校验。[生成注册表](../../backend/app/services/chat/generation_registry.py) 记录调用方类型及访客项目、Widget 标识，取消时先核对作用域。未知、已结束和非本作用域的任务都不能被取消，返回幂等的 `cancelled=false`，避免探测。保留[管理端](../../backend/app/services/chat/session_operations.py)原会话校验。匿名模式的生成 ID 仍需保密。
-3. 收到生成 ID 前客户端只能中断本地请求。注册后在各阶段边界检查取消信号，等待上游首块或两块之间也能停止，无需等下一条文本。取消并回收未完成的异步等待，已开始的向量存储线程按仓库约定等它收尾。用户主动停止且连接存活才发 `cancelled`。客户端断线时释放流、注册项与租约，完成 L2.3 收尾后继续抛出 `CancelledError`，不再写 SSE。收起面板沿用现有行为。
-4. 验收必须含合法跨域预检和失败响应、错误来源、跨项目/Widget/管理端取消、最后一次提问后停止、暂停后停止、上游迟迟不吐字、重复取消、连接断开和新会话不受旧流影响。区分应用策略暂停与进程重启，重启不保证保留在途生成。
+**开流时校验，取消时复用。** 新提问按当前数据库配置检查项目、Widget 归属、启用状态及规范化 Origin。将已验证的项目 UID、Widget UID 和来源作为不可变快照随生成任务注册，管理端无访客快照。后续禁用、删除或改域名只影响新提问，原来源仍能停止这条已开始的回答。匿名模式下生成 ID 仍须保密。单进程内存注册表随进程退出而失效，多进程部署须先解决请求路由与跨进程通知。
+
+保留无请求体的简单 POST。[Widget CORS](../../backend/app/api/visitor/widget_cors.py) 对取消和预检只查[生成注册表](../../backend/app/services/chat/generation_registry.py)，允许的响应显式回显来源，保留 `Vary: Origin`、`Retry-After` 和请求 ID 的跨域可读性。实际 POST 独立校验，不能依靠浏览器阻止读取响应来阻止操作。流程如下。
+
+```text
+取消请求和 OPTIONS 均按生成 ID 查找同项目且同 Widget 的活跃快照
+    找不到时，仅为迟到响应查该项目和 Widget 最近结束的来源
+    预检只允许 POST 及已匹配的规范化来源，不操作生成任务
+实际 POST 缺少来源、格式无效或与已知来源不符 → 403
+    执行独立的取消分钟窗口，未知路径只按 IP 计数
+    再次核对活跃任务和完整快照，仅首次匹配时设置取消信号
+    未知、已结束、重复、跨项目、跨 Widget 或管理员任务 → 不操作，cancelled=false
+注销时删除活跃项，按项目和 Widget 最多缓存 512 条来源，60 秒后失效
+```
+
+近期记录只支持跨域响应和限流，不保留生成 ID、会话或事件，不能据此取消任何任务。没有可验证来源时不添加允许跨域读取的头，浏览器可能无法读取迟到的无操作响应。保持[管理端原会话校验](../../backend/app/services/chat/session_operations.py)。取消请求与预检都必须保持零 SQL。原问答流自己的保存、清理和 L2.3 结算可独立使用数据库。
+
+**取消与关流。** 收到生成 ID 前客户端只能中断本地请求。注册后在上下文准备、检索、快照保存和回答阶段之间检查停止信号，已开始的向量存储线程按仓库约定等它收尾。主回答建连及每次读取同时等待本次 I/O 和同一个停止信号。取消时先取消并等待读取任务退出，再由 Provider 上下文关流，回收信号等待任务。避免对同一连接同时调用手动关闭和上下文关闭。
+
+FastAPI 断连时可能在每个等待点重复取消。仅在回收子任务、关流和保存部分内容时保护清理，不保护模型请求。普通模式只保存已发出的增量，主动停止时只发一次 `cancelled`，其 `delta` 为空。断连时释放注册项和租约，继续抛出 `CancelledError`，不写 SSE。L2.2 高审核须在同一出口丢弃未经批准的内容。L2.3 在 Provider 内部按原调用 ID 收尾，已发送但用量未知仍保留预留。停止读取不能证明供应商已停止计费。
+
+**验收。** 统计取消和预检实际执行的 SQL。覆盖跨域成功与失败响应、错误来源、改域名、跨项目/Widget/管理端隔离、最后一次提问后停止、暂停后停止、重复取消。分别阻塞建连、首块和块间读取，不向上游补发下一块，检查连接只关一次、无遗留注册项或租约。模拟真实 ASGI 断连并检查不写终态。Widget 另验新会话不受旧流影响，收起面板沿用现有行为。
 
 ## 执行与验收清单
 
@@ -215,7 +233,7 @@ input  = min(window - output, 已配置的部署输入上限)
 | `backend/` | L2.1 | `uv run pytest -m "not live" tests/unit/test_rate_limit.py tests/integration/test_database.py tests/integration/test_api.py` |
 | `backend/` | L2.2 | `uv run pytest -m "not live" tests/unit/test_chat.py tests/unit/test_search.py tests/integration/test_chat_pipeline.py tests/integration/test_provider_contracts.py` |
 | `backend/` | L2.3 | `uv run pytest -m "not live" tests/integration/test_database.py tests/integration/test_provider_contracts.py tests/integration/test_chat_pipeline.py tests/integration/test_api.py` |
-| `backend/` | L2.4 | `uv run pytest -m "not live" tests/integration/test_api.py tests/integration/test_chat_pipeline.py tests/unit/test_request_logging.py tests/unit/test_rate_limit.py` |
+| `backend/` | L2.4 | `uv run pytest -m "not live" tests/integration/test_api.py tests/integration/test_chat_pipeline.py tests/integration/test_visitor_quota.py tests/integration/test_provider_contracts.py tests/unit/test_chat.py tests/unit/test_request_logging.py tests/unit/test_rate_limit.py` |
 | `frontend/` | L2.4 及契约变更 | `pnpm test:run tests/unit/widget tests/integration/widget tests/unit/shared/sse.test.ts tests/unit/console/global-chat-store.test.ts`，`pnpm typecheck`，`pnpm build:widget` |
 
 - Python 改动只对已改 Python 文件运行 `uv run ruff format`，再执行 `uv run ruff check app tests`。API 契约更改后，使用更新后的隔离本地 API（8000 端口）在 `frontend/` 运行 `pnpm update-api` 并检查生成差异。避免默认启动时联网下载模型或操作真实数据库。手写 SSE 类型需要单独核对。
