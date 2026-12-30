@@ -1,12 +1,15 @@
+from contextlib import aclosing
 from typing import AsyncIterable, Annotated, cast, AsyncIterator
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request
 from fastapi.sse import ServerSentEvent, EventSourceResponse
 from loguru import logger
+from sqlalchemy import select
 
 from ...deps import (
     SettingsDeps,
     VisitorRateLimiterDeps,
+    VisitorQuotaDeps,
     APIKeyCipherDeps,
     ClientIPDeps,
     ChatOrchestratorServiceDeps,
@@ -16,6 +19,8 @@ from ...deps import (
 )
 from ...schemas import VisitorChatRequest, VisitorChatCancelResponse
 from app.services.chat import ChatInput, RAGChatPlugin
+from app.services.chat.generation_registry import VisitorScope
+from app.services.schemas import ChatStreamEvent
 from app.providers import FullCompleter, completer_factory, ModelSettings
 from app.crud import ProjectCRUD, RAGSearchCRUD
 from app.db.models import Provider, ModelProfile, Project, ProjectWidget
@@ -25,8 +30,12 @@ from app.db.schemas import (
     ProviderRead,
     ModelProfileRead,
 )
-from app.core.exceptions import VisitorRateLimitError
-from app.core.rate_limit import VisitorStreamLease
+from app.core.exceptions import (
+    ChatPolicyError,
+    VisitorDailyLimitError,
+    VisitorPausedError,
+    VisitorRateLimitError,
+)
 from app.core.constants import ChatSessionType, SearchMode
 from app.utils import normalize_origin
 
@@ -34,13 +43,17 @@ from app.utils import normalize_origin
 router = APIRouter()
 
 
-async def get_visitor_chat_request(
-    chat_request: Annotated[
-        VisitorChatRequest, Body(..., description="VisitorChatRequest 请求体")
-    ],
-) -> VisitorChatRequest:
-    """从请求体中解析 VisitorChatRequest 对象，作为依赖注入接口"""
-    return chat_request
+def _policy_response(*codes: str) -> dict:
+    """开流前的策略错误始终使用 JSON 响应"""
+    schema = {
+        "type": "object",
+        "required": ["detail", "code"],
+        "properties": {
+            "detail": {"type": "string"},
+            "code": {"type": "string", "enum": list(codes)},
+        },
+    }
+    return {"content": {"application/json": {"schema": schema}}}
 
 
 async def valid_visitor_stream_project(
@@ -98,16 +111,16 @@ VisitorStreamProjectDeps = Annotated[Project, Depends(valid_visitor_stream_proje
 
 async def valid_visitor_widget(
     request: Request,
-    project: VisitorStreamProjectDeps,
+    project_uid: Annotated[str, Path(..., description="Project UID")],
     session_factory: SessionFactoryDeps,
     widget_uid: Annotated[str, Path(..., description="Widget UID")],
-) -> ProjectWidget:
+) -> VisitorScope:
     """验证 visitor 请求中的 widget 是否属于 project 且允许当前 Origin"""
     async with session_factory() as session:
-        project_crud = ProjectCRUD(session=session)
-        widget = await project_crud.get_project_widget_by_uid(
-            project_id=project.id,
-            widget_uid=widget_uid,
+        widget = await session.scalar(
+            select(ProjectWidget)
+            .join(ProjectWidget.project)
+            .where(Project.uid == project_uid, ProjectWidget.uid == widget_uid)
         )
 
     if not widget:
@@ -117,15 +130,13 @@ async def valid_visitor_widget(
         # 判断 widget 是否启用
         raise HTTPException(status_code=403, detail="Project widget is disabled")
 
-    # 额外检查 origin 是否匹配 widget 的 site_origin
-    # NOTE: 关于 Depends 中的 origin 检查是否必要，后续再分析
-    # 这里的检查逻辑可能是不必要的
+    # CORS 只约束浏览器读取响应，实际操作前仍需检查来源
     origin = request.headers.get("origin")
     if not origin:
         raise HTTPException(status_code=403, detail="Origin header is required")
 
     try:
-        if not normalize_origin(origin) == widget.site_origin:
+        if normalize_origin(origin) != widget.site_origin:
             raise HTTPException(
                 status_code=403,
                 detail="Origin is not allowed for this widget",
@@ -133,7 +144,10 @@ async def valid_visitor_widget(
     except ValueError as exc:
         raise HTTPException(status_code=403, detail="Invalid Origin header") from exc
 
-    return widget
+    return VisitorScope(project_uid=project_uid, widget_uid=widget_uid)
+
+
+VisitorScopeDeps = Annotated[VisitorScope, Depends(valid_visitor_widget)]
 
 
 async def get_visitor_provider_with_model(
@@ -247,71 +261,34 @@ async def get_rag_plugin(
         )
 
 
-async def enforce_visitor_project_rate_limit(
-    visitor_rate_limiter: VisitorRateLimiterDeps,
-    client_ip: ClientIPDeps,
-    project_uid: Annotated[str, Path(..., description="Project UID")],
-) -> None:
-    """强制执行 Visitor 侧的通用 project 请求限流策略"""
-    try:
-        await visitor_rate_limiter.check_request(ip=client_ip, project_uid=project_uid)
-    except VisitorRateLimitError as exc:
-        # 直接上抛，交给全局异常处理器处理
-        raise exc
-
-
-async def enforce_visitor_chat_rate_limit(
+async def get_visitor_chat_request(
+    chat_request: Annotated[
+        VisitorChatRequest, Body(..., description="VisitorChatRequest 请求体")
+    ],
+    scope: VisitorScopeDeps,
     settings: SettingsDeps,
-    chat_request: Annotated[VisitorChatRequest, Depends(get_visitor_chat_request)],
-    _rate_limit: Annotated[None, Depends(enforce_visitor_project_rate_limit)],
-) -> None:
-    """
-    强制执行 Visitor 侧的请求限流策略
-    NOTE: 这里单独将消息长度限制逻辑提取到依赖函数，
-    是因为 fastapi 进入 stream_chat() 中时，此时已经开始 SSE 流程；
-    如果将消息限制逻辑放到 API 函数体中，异常响应可能导致 SSE 不能正确结束
-    """
-    if len(chat_request.message) > settings.visitor_message_max_chars:
-        # visitor 侧单条消息长度限制
-        raise HTTPException(
-            status_code=413,
-            detail="Visitor message is too large.",
-        )
-
-
-async def visitor_stream_lease(
-    project_uid: Annotated[str, Path(..., description="Project UID")],
     client_ip: ClientIPDeps,
     rate_limiter: VisitorRateLimiterDeps,
-) -> AsyncIterator[VisitorStreamLease]:
-    """Visitor 侧的流式对话租约依赖"""
-    try:
-        # 获取 visitor stream 租约
-        lease = await rate_limiter.acquire_stream(
-            ip=client_ip,
-            project_uid=project_uid,
-        )
-    except VisitorRateLimitError as exc:
-        raise exc
-
-    try:
-        yield lease
-    finally:
-        # 释放 visitor stream 租约
-        await rate_limiter.release_stream(lease)
+) -> VisitorChatRequest:
+    """验证来源后检查暂停状态和短期限制，避免提前装配模型"""
+    if not settings.visitor_chat_enabled:
+        raise VisitorPausedError()
+    await rate_limiter.check_request(
+        ip=client_ip or "unknown", project_uid=scope.project_uid
+    )
+    if len(chat_request.message) > settings.visitor_message_max_chars:
+        raise HTTPException(status_code=413, detail="Visitor message is too large.")
+    return chat_request
 
 
-@router.post(
-    "/project/{project_uid}/widget/{widget_uid}/chat/stream",
-    response_class=EventSourceResponse,
-    tags=["SSE"],
-)
-async def stream_chat(
+async def admit_visitor_stream(
     chat_request: Annotated[VisitorChatRequest, Depends(get_visitor_chat_request)],
-    _rate_limit: Annotated[None, Depends(enforce_visitor_chat_rate_limit)],
-    _lease: Annotated[VisitorStreamLease, Depends(visitor_stream_lease)],
+    scope: VisitorScopeDeps,
+    settings: SettingsDeps,
+    client_ip: ClientIPDeps,
+    quota: VisitorQuotaDeps,
+    rate_limiter: VisitorRateLimiterDeps,
     project: VisitorStreamProjectDeps,
-    _widget: Annotated[ProjectWidget, Depends(valid_visitor_widget)],
     completer: Annotated[FullCompleter, Depends(get_visitor_completer)],
     provider_with_model: Annotated[
         ProviderWithModelInternalRead, Depends(get_visitor_provider_with_model)
@@ -319,22 +296,53 @@ async def stream_chat(
     chat_service: ChatOrchestratorServiceDeps,
     model_settings: Annotated[ModelSettings, Depends(get_visitor_model_settings)],
     rag_plugin: Annotated[RAGChatPlugin | None, Depends(get_rag_plugin)],
+) -> AsyncIterator[AsyncIterable[ChatStreamEvent]]:
+    """所有前置校验通过后才占用租约和日次数，拒绝必须发生在 SSE 开流前"""
+    lease = await rate_limiter.acquire_stream(
+        ip=client_ip or "unknown", project_uid=project.uid
+    )
+    try:
+        limit = settings.visitor_requests_per_ip_per_day
+        if limit is not None:
+            if client_ip is None:
+                logger.warning("Visitor quota requires a valid client IP")
+                raise ChatPolicyError()
+            await quota.accept(ip=client_ip, limit=limit)
+
+        # 只创建异步生成器，交给 SSE 响应迭代时才开始问答
+        events = chat_service.stream_rag_chat(
+            project=project,
+            chat_input=ChatInput(
+                message=chat_request.message,
+                chat_session_uid=chat_request.chat_session_uid,
+            ),
+            completer=completer,
+            provider_with_model=provider_with_model,
+            requester_type=ChatSessionType.VISITOR,
+            visitor_scope=scope,
+            model_settings=model_settings,
+            rag_plugin=rag_plugin,
+        )
+        async with aclosing(events):
+            yield events
+    finally:
+        await rate_limiter.release_stream(lease)
+
+
+@router.post(
+    "/project/{project_uid}/widget/{widget_uid}/chat/stream",
+    response_class=EventSourceResponse,
+    responses={
+        429: _policy_response(VisitorRateLimitError.code, VisitorDailyLimitError.code),
+        503: _policy_response(VisitorPausedError.code, ChatPolicyError.code),
+    },
+    tags=["SSE"],
+)
+async def stream_chat(
+    events: Annotated[AsyncIterable[ChatStreamEvent], Depends(admit_visitor_stream)],
 ) -> AsyncIterable[ServerSentEvent]:
-    """
-    Visitor 侧的流式对话接口
-    """
-    async for event in chat_service.stream_rag_chat(
-        project=project,
-        chat_input=ChatInput(
-            message=chat_request.message,
-            chat_session_uid=chat_request.chat_session_uid,
-        ),
-        completer=completer,
-        provider_with_model=provider_with_model,
-        requester_type=ChatSessionType.VISITOR,
-        model_settings=model_settings,
-        rag_plugin=rag_plugin,
-    ):
+    """Visitor 侧的流式对话接口"""
+    async for event in events:
         yield ServerSentEvent(
             event=event.event,
             data=event.model_dump(
@@ -348,21 +356,21 @@ async def stream_chat(
 @router.post(
     "/project/{project_uid}/widget/{widget_uid}/generation/{generation_uid}/cancel",
     response_model=VisitorChatCancelResponse,
+    responses={429: _policy_response(VisitorRateLimitError.code)},
 )
 async def cancel_visitor_generation(
-    response: Response,
-    _rate_limit: Annotated[None, Depends(enforce_visitor_project_rate_limit)],
+    scope: VisitorScopeDeps,
+    client_ip: ClientIPDeps,
+    rate_limiter: VisitorRateLimiterDeps,
     generation_registry: GenerationRegistryDeps,
-    widget_uid: Annotated[str, Path(..., description="Widget UID")],
     generation_uid: Annotated[str, Path(..., description="生成任务 UID")],
 ):
     """取消 visitor 侧活跃 LLM 生成；已结束时幂等 no-op"""
-    # cancel 无请求体，openapi-fetch 发送 simple request，
-    # 可以不处理 OPTIONS preflight CORS 验证请求
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    cancelled = generation_registry.cancel(generation_uid)
+    await rate_limiter.check_request(
+        ip=client_ip or "unknown", project_uid=scope.project_uid, cancel=True
+    )
     return VisitorChatCancelResponse(
-        widget_uid=widget_uid,
+        widget_uid=scope.widget_uid,
         generation_uid=generation_uid,
-        cancelled=cancelled,
+        cancelled=generation_registry.cancel_visitor(generation_uid, scope),
     )

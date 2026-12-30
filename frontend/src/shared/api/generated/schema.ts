@@ -4093,6 +4093,32 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        detail: string;
+                        /** @enum {string} */
+                        code: "rate_limited" | "visitor_daily_limit";
+                    };
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        detail: string;
+                        /** @enum {string} */
+                        code: "visitor_paused" | "policy_unavailable";
+                    };
+                };
+            };
         };
     };
     cancel_visitor_generation_visitor_project__project_uid__widget__widget_uid__generation__generation_uid__cancel_post: {
@@ -4100,12 +4126,12 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Widget UID */
-                widget_uid: string;
                 /** @description 生成任务 UID */
                 generation_uid: string;
                 /** @description Project UID */
                 project_uid: string;
+                /** @description Widget UID */
+                widget_uid: string;
             };
             cookie?: never;
         };
@@ -4127,6 +4153,19 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        detail: string;
+                        /** @enum {string} */
+                        code: "rate_limited";
+                    };
                 };
             };
         };

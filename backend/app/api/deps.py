@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from ipaddress import IPv6Address, ip_address
 from typing import Annotated
 
 from fastapi import Depends, Request, HTTPException, Path
@@ -28,6 +29,7 @@ from app.services.sources import (
 )
 from app.services.indexing import SourceItemIndexingService
 from app.services.jobs import RAGJobManager
+from app.services.visitor_quota import VisitorQuota
 from app.rag.search import HybridSearch
 from app.services.search import RAGRetrievalService
 from app.services.model_profiles import ModelProfileService
@@ -60,6 +62,10 @@ async def get_db(
 ) -> AsyncIterator[AsyncSession]:
     async with factory() as session, session.begin():
         yield session
+
+
+def get_visitor_quota(request: Request) -> VisitorQuota:
+    return request.app.state.visitor_quota
 
 
 def get_visitor_rate_limiter(request: Request) -> VisitorRateLimiter:
@@ -161,21 +167,21 @@ async def get_model_profile_crud(session: "SessionDeps") -> ModelProfileCRUD:
 
 
 # =========== 工具函数封装依赖注入接口 ===========
-def get_client_ip(request: Request) -> str:
-    """按配置读取代理传入的客户端 IP，否则使用直连地址。"""
+def get_client_ip(request: Request) -> str | None:
+    """可信代理必须覆盖外部传入的转发头，缺失时不能把代理当作访客"""
     if get_settings(request).visitor_trust_proxy_headers:
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            # 取第一个 IP
-            client_ip = forwarded_for.split(",", 1)[0].strip()
-            if client_ip:
-                return client_ip
-
-    # fallback 到 request.client.host
-    if request.client:
-        return request.client.host
-
-    return "unknown"
+        raw = request.headers.get("X-Forwarded-For", "").partition(",")[0].strip()
+    else:
+        raw = request.client.host if request.client else ""
+    try:
+        address = ip_address(raw)
+    except ValueError:
+        return None
+    if isinstance(address, IPv6Address):
+        if address.scope_id is not None:
+            return None
+        address = address.ipv4_mapped or address
+    return str(address)
 
 
 async def valid_project(
@@ -336,7 +342,8 @@ RAGSearchCRUDeps = Annotated[RAGSearchCRUD, Depends(get_rag_search_crud)]
 ModelProfileCRUDeps = Annotated[ModelProfileCRUD, Depends(get_model_profile_crud)]
 
 
-ClientIPDeps = Annotated[str, Depends(get_client_ip)]
+ClientIPDeps = Annotated[str | None, Depends(get_client_ip)]
+VisitorQuotaDeps = Annotated[VisitorQuota, Depends(get_visitor_quota)]
 # valid project 依赖
 ValidProjectDeps = Annotated[Project, Depends(valid_project)]
 ValidChatSessionDeps = Annotated[ChatSession, Depends(valid_chat_session)]

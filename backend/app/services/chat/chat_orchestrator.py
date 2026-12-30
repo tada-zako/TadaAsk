@@ -2,12 +2,12 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import AsyncIterable
+from typing import AsyncGenerator
 
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .generation_registry import GenerationRegistry
+from .generation_registry import GenerationRegistry, VisitorScope
 from .context_builder import ContextBuilder
 from .compaction_service import CompactionService
 from ..search import RAGRetrievalService
@@ -475,7 +475,8 @@ class ChatOrchestratorService:
         requester_type: ChatSessionType,
         model_settings: ModelSettings,
         rag_plugin: RAGChatPlugin | None,
-    ) -> AsyncIterable[ChatStreamEvent]:
+        visitor_scope: VisitorScope | None = None,
+    ) -> AsyncGenerator[ChatStreamEvent]:
         """流式对话；调用 RAG 服务"""
 
         # 0. 预备参数
@@ -545,6 +546,7 @@ class ChatOrchestratorService:
             generation = self.generation_registry.register(
                 session_uid=chat_session.uid,
                 message_uid=assistant_message.uid,
+                visitor_scope=visitor_scope,
             )
             generation_log = generation_log.bind(
                 generation_uid=generation.generation_uid

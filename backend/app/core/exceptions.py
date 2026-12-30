@@ -119,4 +119,21 @@ class RateLimitExceededError(Exception):
 class VisitorRateLimitError(RateLimitExceededError):
     """Visitor 侧请求被限流时抛出的异常，用于触发限流事件"""
 
-    pass
+    code = "rate_limited"
+
+
+class VisitorDailyLimitError(VisitorRateLimitError):
+    code = "visitor_daily_limit"
+
+
+class ChatPolicyError(Exception):
+    """只允许将预定义的提示返回给客户端"""
+
+    status_code = 503
+    code = "policy_unavailable"
+    detail = "Chat service is temporarily unavailable."
+
+
+class VisitorPausedError(ChatPolicyError):
+    code = "visitor_paused"
+    detail = "Visitor chat is temporarily paused."

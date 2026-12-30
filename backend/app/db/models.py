@@ -1,10 +1,11 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum,
     Float,
@@ -43,6 +44,19 @@ NAMING_CONVENTION = {
 # =========================
 class Base(AsyncAttrs, DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+class VisitorDailyRequest(Base):
+    """按北京时间自然日和规范化 IP 统计全站获准提问次数"""
+
+    __tablename__ = "visitor_daily_requests"
+    __table_args__ = (
+        CheckConstraint("accepted >= 0", name="ck_visitor_daily_accepted"),
+    )
+
+    day: Mapped[date] = mapped_column(primary_key=True)
+    ip: Mapped[str] = mapped_column(String(39), primary_key=True)
+    accepted: Mapped[int] = mapped_column(Integer)
 
 
 class Admin(Base):

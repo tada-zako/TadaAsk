@@ -15,7 +15,11 @@ from app.core.request_logging import (
     UnhandledExceptionMiddleware,
     internal_server_error_response,
 )
-from app.core.exceptions import RateLimitExceededError
+from app.core.exceptions import (
+    ChatPolicyError,
+    RateLimitExceededError,
+    VisitorRateLimitError,
+)
 from app.core.security import (
     get_password_hash,
     verify_password,
@@ -46,6 +50,7 @@ from app.services.indexing import (
     SourceItemIndexingService,
 )
 from app.services.jobs import RAGJobManager
+from app.services.visitor_quota import VisitorQuota
 from app.services.sources import SourceItemDeletionService, WebCrawlSyncService
 from app.api import admin, visitor
 from app.api.admin.cors import AdminScopedCORSMiddleware
@@ -179,6 +184,7 @@ async def _initialize_services(
     )
 
     # 挂载 visitor 限流器实例
+    app.state.visitor_quota = VisitorQuota(session_factory)
     app.state.visitor_rate_limiter = VisitorRateLimiter(
         enabled=app_settings.visitor_rate_limit_enabled,
         ip_project_per_minute=app_settings.visitor_rate_limit_ip_project_per_minute,
@@ -297,10 +303,22 @@ def register_exception_handlers(app: FastAPI) -> None:
             event="http.request.rate_limited",
             retry_after_seconds=exc.retry_after_seconds,
         ).warning("HTTP request rate limited")
+        content = {"detail": exc.message}
+        if isinstance(exc, VisitorRateLimitError):
+            content["code"] = exc.code
         return JSONResponse(
             status_code=429,
-            content={"detail": exc.message},
+            content=content,
             headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
+
+    @app.exception_handler(ChatPolicyError)
+    async def chat_policy_error_handler(
+        _: Request, exc: ChatPolicyError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail, "code": exc.code},
         )
 
     @app.exception_handler(StarletteHTTPException)

@@ -3,6 +3,12 @@ from dataclasses import dataclass
 import uuid
 
 
+@dataclass(frozen=True)
+class VisitorScope:
+    project_uid: str
+    widget_uid: str
+
+
 @dataclass
 class ActiveGeneration:
     """LLM 生成对象；用于管理 LLM 输出的连接"""
@@ -11,6 +17,7 @@ class ActiveGeneration:
     session_uid: str
     message_uid: str | None
     cancel_event: asyncio.Event
+    visitor_scope: VisitorScope | None
 
 
 class GenerationRegistry:
@@ -24,6 +31,7 @@ class GenerationRegistry:
         *,
         session_uid: str,
         message_uid: str | None = None,
+        visitor_scope: VisitorScope | None = None,
     ) -> ActiveGeneration:
         """注册新的 LLM 生成对象"""
         generation = ActiveGeneration(
@@ -31,10 +39,17 @@ class GenerationRegistry:
             session_uid=session_uid,
             message_uid=message_uid,
             cancel_event=asyncio.Event(),
+            visitor_scope=visitor_scope,
         )
 
         self._registry[generation.generation_uid] = generation
         return generation
+
+    def cancel_visitor(self, generation_uid: str, scope: VisitorScope) -> bool:
+        generation = self._registry.get(generation_uid)
+        if generation is None or generation.visitor_scope != scope:
+            return False
+        return self.cancel(generation_uid)
 
     def cancel(self, generation_uid: str) -> bool:
         """设置取消事件；用于通知 LLM 异步生成器取消生成"""

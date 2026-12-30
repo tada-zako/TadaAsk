@@ -36,6 +36,7 @@ from app.services.indexing import (
     SourceItemIndexingService,
 )
 from app.services.jobs import RAGJobManager
+from app.services.visitor_quota import VisitorQuota
 from app.rag.indexing import DocumentIndexer
 from app.rag.storage import SQLiteIndexStore, SQLiteSearchReader
 from app.rag.search import HybridSearch
@@ -206,6 +207,7 @@ def runtime_overrides(
     )
     return {
         "source_item_deletion_service": deletion,
+        "visitor_quota": VisitorQuota(session_factory),
         "visitor_rate_limiter": VisitorRateLimiter(
             enabled=False,
             ip_project_per_minute=1,

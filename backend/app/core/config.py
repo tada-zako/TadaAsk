@@ -3,7 +3,7 @@ from typing import Literal, cast
 import pathlib
 from loguru import logger
 
-from pydantic import BaseModel, model_validator, field_validator, ValidationInfo
+from pydantic import BaseModel, Field, model_validator, field_validator, ValidationInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -124,7 +124,11 @@ class Settings(BaseSettings):
     # =======================================
     # visitor 侧请求限制
     # =======================================
-    visitor_rate_limit_enabled: bool = True  # 是否启用 visitor 请求限制
+    visitor_chat_enabled: bool = True
+    visitor_requests_per_ip_per_day: int | None = Field(
+        default=None, gt=0, le=2**63 - 1
+    )
+    visitor_rate_limit_enabled: bool = True  # 仅控制内存窗口和并发限制
 
     visitor_rate_limit_ip_project_per_minute: int = 6  # 每 IP + project：6 次 / 分钟
     visitor_rate_limit_ip_project_per_hour: int = 60  # 每 IP + project：60 次 / 小时
@@ -155,6 +159,15 @@ class Settings(BaseSettings):
     # ================================
     # 验证逻辑
     # ================================
+    @field_validator("visitor_requests_per_ip_per_day", mode="before")
+    @classmethod
+    def validate_daily_limit(cls, value: object) -> object:
+        if value is None or type(value) is int:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            return value
+        raise ValueError("VISITOR_REQUESTS_PER_IP_PER_DAY must be a positive integer")
+
     @field_validator("log_level", mode="before")
     @classmethod
     def normalize_log_level(cls, value: str) -> str:

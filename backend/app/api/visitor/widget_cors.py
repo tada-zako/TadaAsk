@@ -18,13 +18,13 @@ class WidgetScopedCORSMiddleware:
     """
     visitor 侧 widget 请求 API 的 widget scoped CORS 中间件；
 
-    该中间件只处理 visitor widget chat stream 请求。
+    处理访客提问、取消及其预检请求
     """
 
     # 路径匹配正则
     _path_pattern = re.compile(
         r"^/visitor/project/(?P<project_uid>[^/]+)/widget/"
-        r"(?P<widget_uid>[^/]+)/chat/stream/?$"
+        r"(?P<widget_uid>[^/]+)/(?:chat/stream|generation/[^/]+/cancel)/?$"
     )
 
     def __init__(

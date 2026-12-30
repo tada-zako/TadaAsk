@@ -34,6 +34,7 @@ async def test_alembic_upgrade_from_empty_sqlite_and_fts_initialization(
                 "source_items",
                 "document_chunks",
                 "chat_messages",
+                "visitor_daily_requests",
             } <= tables
 
         await database.initialize_fts()
