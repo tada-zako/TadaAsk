@@ -3,13 +3,11 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from math import ceil
 
 from loguru import logger
-from sqlalchemy import delete, text
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import ChatPolicyError, VisitorDailyLimitError
-from app.db.models import VisitorDailyRequest
+from app.crud import VisitorQuotaCRUD
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -34,22 +32,12 @@ class VisitorQuota:
     async def accept(self, *, ip: str, limit: int) -> None:
         try:
             async with self.session_factory() as session, session.begin():
-                # 先获得 SQLite 写锁，避免等待期间跨过午夜仍使用前一天的额度
-                await session.execute(text("BEGIN IMMEDIATE"))
+                quota = VisitorQuotaCRUD(session)
+                # 等待写锁可能跨过午夜，取得锁后再确定计数日期
+                await quota.acquire_write_lock()
                 now = self.clock().astimezone(BEIJING)
                 day = now.date()
-                table = VisitorDailyRequest
-                stmt = (
-                    insert(table)
-                    .values(day=day, ip=ip, accepted=1)
-                    .on_conflict_do_update(
-                        index_elements=[table.day, table.ip],
-                        set_={"accepted": table.accepted + 1},
-                        where=table.accepted < limit,
-                    )
-                    .returning(table.accepted)
-                )
-                if await session.scalar(stmt) is None:
+                if not await quota.increment_if_available(day=day, ip=ip, limit=limit):
                     midnight = datetime.combine(
                         day + timedelta(days=1), time.min, BEIJING
                     )
@@ -67,13 +55,11 @@ class VisitorQuota:
             await self._clean_expired(day)
 
     async def _clean_expired(self, day: date) -> None:
-        # 复合主键以日期开头，清理失败不影响已提交的准入或次日计数
+        # 清理失败不影响已提交的准入或次日计数
         self._last_cleanup = day
         try:
             async with self.session_factory() as session, session.begin():
-                await session.execute(
-                    delete(VisitorDailyRequest).where(VisitorDailyRequest.day < day)
-                )
+                await VisitorQuotaCRUD(session).delete_before(day)
         except SQLAlchemyError as exc:
             logger.bind(error_type=type(exc).__name__).warning(
                 "Visitor quota cleanup failed"

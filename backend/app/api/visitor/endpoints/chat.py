@@ -4,7 +4,6 @@ from typing import AsyncIterable, Annotated, cast, AsyncIterator
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request
 from fastapi.sse import ServerSentEvent, EventSourceResponse
 from loguru import logger
-from sqlalchemy import select
 
 from ...deps import (
     SettingsDeps,
@@ -23,7 +22,7 @@ from app.services.chat.generation_registry import VisitorScope
 from app.services.schemas import ChatStreamEvent
 from app.providers import FullCompleter, completer_factory, ModelSettings
 from app.crud import ProjectCRUD, RAGSearchCRUD
-from app.db.models import Provider, ModelProfile, Project, ProjectWidget
+from app.db.models import Provider, ModelProfile, Project
 from app.rag.search import HybridSearchOptions
 from app.db.schemas import (
     ProviderWithModelInternalRead,
@@ -117,10 +116,8 @@ async def valid_visitor_widget(
 ) -> VisitorScope:
     """验证 visitor 请求中的 widget 是否属于 project 且允许当前 Origin"""
     async with session_factory() as session:
-        widget = await session.scalar(
-            select(ProjectWidget)
-            .join(ProjectWidget.project)
-            .where(Project.uid == project_uid, ProjectWidget.uid == widget_uid)
+        widget = await ProjectCRUD(session).get_visitor_widget(
+            project_uid=project_uid, widget_uid=widget_uid
         )
 
     if not widget:

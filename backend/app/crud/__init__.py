@@ -5,6 +5,7 @@ from .project import ProjectCRUD
 from .source import SourceCRUD
 from .rag_search import RAGSearchCRUD
 from .model_profile import ModelProfileCRUD
+from .visitor_quota import VisitorQuotaCRUD
 
 __all__ = [
     "AdminCRUD",
@@ -14,4 +15,5 @@ __all__ = [
     "SourceCRUD",
     "RAGSearchCRUD",
     "ModelProfileCRUD",
+    "VisitorQuotaCRUD",
 ]

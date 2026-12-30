@@ -1,7 +1,6 @@
 import functools
 import re
 
-from sqlalchemy import select
 from collections.abc import Callable
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import Headers, MutableHeaders
@@ -9,7 +8,7 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from loguru import logger
 
-from app.db.models import Project, ProjectWidget
+from app.crud import ProjectCRUD
 from app.services.chat.generation_registry import GenerationRegistry
 from app.utils import normalize_origin
 
@@ -94,20 +93,16 @@ class WidgetScopedCORSMiddleware:
             return scope is not None and scope.origin == normalized_origin
 
         # 仅新提问需要读取当前部署配置
-        stmt = (
-            select(ProjectWidget.site_origin)
-            .join(Project, Project.id == ProjectWidget.project_id)
-            .where(
-                Project.uid == project_uid,
-                ProjectWidget.uid == widget_uid,
-                ProjectWidget.is_enabled.is_(True),
-            )
-        )
         async with self.session_factory() as session:
-            configured_origin = await session.scalar(stmt)
+            widget = await ProjectCRUD(session).get_visitor_widget(
+                project_uid=project_uid, widget_uid=widget_uid
+            )
 
-        # 文本比较；请求 origin 和允许 origin 是否一致
-        is_allowed = configured_origin == normalized_origin
+        is_allowed = (
+            widget is not None
+            and widget.is_enabled
+            and widget.site_origin == normalized_origin
+        )
         logger.bind(
             event="security.widget_origin.checked",
             project_uid=project_uid,

@@ -16,6 +16,7 @@ Run commands from the directory indicated below.
 - After Python changes, run `uv run ruff format` on the changed Python files only, then `uv run ruff check app tests`.
 - Use `pnpm typecheck` for frontend type checks. `pnpm build` includes type checking and builds both the console and widget.
 - When the API contract changes, run `pnpm update-api` in `frontend/` against the updated local API on port 8000.
+- Preserve the existing API, Service, CRUD, and Store boundaries. Keep business orchestration and transaction coordination in services, and database queries and persistence details in CRUD or dedicated storage modules.
 
 ## Rules for preventing regressions
 

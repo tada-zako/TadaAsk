@@ -3,7 +3,7 @@ from typing import Sequence
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, load_only
 
 from app.db.models import (
     ModelProfile,
@@ -172,6 +172,18 @@ class ProjectCRUD:
         )
         result = await self.session.execute(stmt)
         return result.scalars().all()
+
+    async def get_visitor_widget(
+        self, *, project_uid: str, widget_uid: str
+    ) -> ProjectWidget | None:
+        """按两个公开 UID 核对归属，只加载访客准入需要的配置"""
+        stmt = (
+            select(ProjectWidget)
+            .join(ProjectWidget.project)
+            .where(Project.uid == project_uid, ProjectWidget.uid == widget_uid)
+            .options(load_only(ProjectWidget.is_enabled, ProjectWidget.site_origin))
+        )
+        return await self.session.scalar(stmt)
 
     async def get_project_widget_by_uid(
         self, *, project_id: int, widget_uid: str
