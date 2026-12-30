@@ -39,7 +39,7 @@
 
 ## L2.1 暂停与每日访客次数
 
-**现状。** [限流器](../../backend/app/core/rate_limit.py) 已有按 IP、项目和组合键的分钟/小时滑动窗口及活跃流租约，重启后消失。[访客入口](../../backend/app/api/visitor/endpoints/chat.py) 已校验项目、模型、Widget、Origin 和消息长度。取消独立使用分钟窗口。`VisitorChatRequest` 仅带消息和可选会话标识，库里的 `visitor_id` 不能当作已验证用户。
+**现状。** [Widget 中间件](../../backend/app/api/visitor/widget_cors.py)通过 [ProjectCRUD](../../backend/app/crud/project.py) 按项目和 Widget UID 一次读取启用状态与部署来源。通过校验后将不可变的 `VisitorScope` 写入 `request.state`。[访客入口](../../backend/app/api/visitor/endpoints/chat.py) 要求有本次校验结果，再检查暂停、消息、模型和资料。[内存限流器](../../backend/app/core/rate_limit.py) 保留提问的分钟/小时窗口及活跃流租约，取消独立使用分钟窗口。库里的 `visitor_id` 不能当作已验证用户。
 
 ### 准入和暂停
 
@@ -51,23 +51,26 @@
 
 首版用可信客户端 IP 近似一人。全站按 IP 计数，不按 Project、Widget、会话或 cookie 拆分。共享网络会共用额度，切换网络可能获得新额度。产品文案写“当前网络今日提问次数已用完”。身份认证、设备指纹及访客独立金额账户均不做。
 
-沿用 `get_client_ip`，在可信边界把 IPv4、IPv6 和 IPv4 映射地址规范化。仅在受控反代链下信任 XFF。当前 Compose 打开此选项，外层须覆盖公网传入的头且内部端口不能直连，参见[代理样例](../../deploy/nginx/tadaask.conf.example)。启用日限额时拿不到可信 IP 就拒绝该请求，不能让任意字符串成为新额度。按日去重只保存必要的规范化地址，不在金额账本、响应或业务日志复写。新表只需短期保留。首次启用前约定清理周期，按日索引独立清理过期计数，换日不依赖清理成功。
+沿用 `get_client_ip`，在可信边界把 IPv4、IPv6 和 IPv4 映射地址规范化。仅在受控反代链下信任 XFF。当前 Compose 打开此选项，外层须覆盖公网传入的头且内部端口不能直连，参见[代理样例](../../deploy/nginx/tadaask.conf.example)。启用日限额时拿不到可信 IP 就拒绝该请求，不能让任意字符串成为新额度。按日去重只保存必要的规范化地址，不在金额账本、响应或业务日志复写。过期计数在当天首次获准后独立清理，无流量或关闭日限额期间不主动清理，换日不依赖清理成功。
 
 ### 计数事务
 
-在 [ORM](../../backend/app/db/models.py) 与 [Alembic](../../backend/alembic/versions) 增加 `visitor_daily_requests(day, ip, accepted)`，主键 `(day, ip)`，非负整数计数。基线迁移头为 `9c334119d1f9`，执行前复核。日限额关闭时跳过该表。建议在 `backend/app/services/` 内新建独立的额度服务，保持内存限流器不依赖数据库。
+[迁移 81def6a7c3bd](../../backend/alembic/versions/81def6a7c3bd_visitor_daily_requests.py) 在 `9c334119d1f9` 之后增加 `visitor_daily_requests(day, ip, accepted)`，主键 `(day, ip)`，计数非负。日限额关闭时跳过该表。[日计数服务](../../backend/app/services/visitor_quota.py) 管理会话和事务，决定计数日期、拒绝原因与清理时机。[VisitorQuotaCRUD](../../backend/app/crud/visitor_quota.py) 借用当前会话执行写锁、条件更新和删除，不自行提交或关闭会话。
 
 ```text
 有效 stream 请求
-    保留短期防刷，校验请求、项目、来源、消息、模型和可用资料
-    检查暂停及已知的金额耗尽状态（L2.3），取得并发租约
-    若启用每日次数，在短事务内执行
+    校验请求来源和部署归属，检查暂停、短期防刷、消息、模型和可用资料
+    检查已知的金额耗尽状态（L2.3），取得并发租约
+    若启用每日次数，开启独立短事务
+        首条语句 BEGIN IMMEDIATE，等待取得写锁
+        读取服务端时钟，按北京时间确定 day
         INSERT (day, ip, accepted=1)
         ON CONFLICT(day, ip) DO UPDATE SET accepted = accepted + 1
             WHERE accepted < limit
         RETURNING accepted
-        没有返回行 → 拒绝并给出到下一本地午夜的 Retry-After
-    提交成功后才进入现有 SSE 流程
+        没有返回行 → 回滚并给出到下一北京时间零点的 Retry-After
+        提交成功后才放行，当天首次获准后另开短事务清理之前日期的计数
+    进入现有 SSE 流程
     无论准入失败、取消、断流或成功，取得的租约只释放一次
 ```
 
@@ -83,7 +86,7 @@
 
 [项目高级设置](../../frontend/src/console/components/project/settings/VisitorAdvancedSettingsSection.vue) 已有最大输出，`ProjectSettings.visitor_max_output_tokens` 默认 1536。[生成配置](../../backend/app/providers/base.py)优先取项目值，[上下文预算](../../backend/app/services/utils/token_budget.py)却只看模型档案。自定义模型可填窗口，目录模型[只允许切换启用](../../backend/app/services/model_profiles.py)。不要新增 ModelProfile 列、前端配置表单或改写管理员保存的原值。
 
-在 [访客依赖](../../backend/app/api/visitor/endpoints/chat.py) 解析出本次的请求策略。策略只作用于访客，并进入[编排](../../backend/app/services/chat/chat_orchestrator.py)和本次使用的模型实例。新 token 限制均未配置时走原路径。主回答和辅助调用在进入各 Provider 的公共调用接口前应用同一个策略，分别校验 `chat`、`stream_chat` 和 `complete_structured`，避免只保护 DeepSeek 或漏掉内部新建的辅助参数。管理员保持现有生成参数，也要经过 L2.3 费用检查。
+在 [访客依赖](../../backend/app/api/visitor/endpoints/chat.py) 使用已验证的请求范围和已加载的项目、模型配置组装本次请求策略。无需再次解析 Origin 或查 Widget。生成注册表只保存取消所需的归属快照，策略随请求进入[编排](../../backend/app/services/chat/chat_orchestrator.py)和本次使用的模型实例。新 token 限制均未配置时走原路径。访客主回答和辅助调用在进入各 Provider 的公共调用接口前应用同一个策略，分别校验 `chat`、`stream_chat` 和 `complete_structured`，避免只保护 DeepSeek 或漏掉内部新建的辅助参数。管理员保持现有生成参数，也要经过 L2.3 费用检查。
 
 ```text
 window = 模型上下文窗口，缺失时用已有 LLM_DEFAULT_CONTEXT_WINDOW_TOKENS
@@ -150,12 +153,14 @@ input  = min(window - output, 已配置的部署输入上限)
 
 ### 持久化与失败处理
 
+账本沿用日计数的分层。费用服务负责预留、结算决策和独立短事务，专用 CRUD 或 Store 封装写锁、条件更新、明细和汇总查询。Provider 负责报告实际出站状态和回执，取消接口不读写账本。流式调用从建连开始就要有收尾逻辑，因建连失败或取消时 Provider 可能尚未返回响应对象。
+
 在 L2.1 迁移之后追加独立迁移。日汇总 `llm_daily_spend(day PK, used, held, blocked)` 存已结算、仍占用金额和异常停用标记。明细 `llm_call_usage(call_uid PK, day, request_id, caller, provider, model, rate_version, reserved, settled, state, created_at, updated_at)` 补充可空的输入、命中和输出 token 数，按日期和状态索引。金额非负，`settled` 未知时留空。不要级联删除历史账目，不存密钥、IP、提问、回答、检索文本或供应商原始错误。
 
 ```text
 准入预查只用于尽早提示，最终决定在每次 SDK 调用前作出
 短事务一
-    取北京时间日期 D，按需创建汇总行
+    先取得写锁，再读取时钟确定北京时间日期 D，按需创建汇总行
     UPDATE 当日汇总 SET held = held + R
         WHERE day = D AND NOT blocked AND R <= limit - used - held
     未更新 → 预算不足，不发送
@@ -203,26 +208,29 @@ input  = min(window - output, 已配置的部署输入上限)
 
 **开流时校验，取消时复用。** 新提问按当前数据库配置检查项目、Widget 归属、启用状态及规范化 Origin。将已验证的项目 UID、Widget UID 和来源作为不可变快照随生成任务注册，管理端无访客快照。后续禁用、删除或改域名只影响新提问，原来源仍能停止这条已开始的回答。匿名模式下生成 ID 仍须保密。单进程内存注册表随进程退出而失效，多进程部署须先解决请求路由与跨进程通知。
 
-保留无请求体的简单 POST。[Widget CORS](../../backend/app/api/visitor/widget_cors.py) 对取消和预检只查[生成注册表](../../backend/app/services/chat/generation_registry.py)，允许的响应显式回显来源，保留 `Vary: Origin`、`Retry-After` 和请求 ID 的跨域可读性。实际 POST 独立校验，不能依靠浏览器阻止读取响应来阻止操作。流程如下。
+[Widget CORS](../../backend/app/api/visitor/widget_cors.py) 统一处理预检和实际请求。取消保留无请求体的简单 POST，两种请求都只读取[活跃任务](../../backend/app/services/chat/generation_registry.py)。每次请求单独验证，预检成功不能替代 POST 校验。只向已验证来源回显 Origin，保留 `Vary: Origin`，允许读取 `Retry-After` 和请求 ID。
 
 ```text
-取消请求和 OPTIONS 均按生成 ID 查找同项目且同 Widget 的活跃快照
-    找不到时，仅为迟到响应查该项目和 Widget 最近结束的来源
-    预检只允许 POST 及已匹配的规范化来源，不操作生成任务
-实际 POST 缺少来源、格式无效或与已知来源不符 → 403
-    执行独立的取消分钟窗口，未知路径只按 IP 计数
-    再次核对活跃任务和完整快照，仅首次匹配时设置取消信号
-    未知、已结束、重复、跨项目、跨 Widget 或管理员任务 → 不操作，cancelled=false
-注销时删除活跃项，按项目和 Widget 最多缓存 512 条来源，60 秒后失效
+中间件按生成 ID 查找活跃访客快照，匹配项目、Widget 和规范化 Origin
+    OPTIONS 仅允许已验证来源的 POST 预检，否则返回 400，不改变任务
+    POST 缺少来源、格式无效或同一部署的来源不匹配 → 403
+    POST 任务未知、已注销、跨项目、跨 Widget 或属于管理员 → 无快照
+    将本次校验结果放入 request.state，不创建历史缓存
+Cancel API 执行独立分钟限流，无快照时只按 IP 计数
+    无快照 → cancelled=false，不设置信号，不回显跨域来源
+    有快照 → 限流等待后由 cancel_visitor 再核对任务是否仍活跃、快照是否相同
+        已注销、归属不符或已经停止 → cancelled=false
+        仍匹配且首次停止 → 设置取消信号，cancelled=true
+注销时直接移除活跃项
 ```
 
-近期记录只支持跨域响应和限流，不保留生成 ID、会话或事件，不能据此取消任何任务。没有可验证来源时不添加允许跨域读取的头，浏览器可能无法读取迟到的无操作响应。保持[管理端原会话校验](../../backend/app/services/chat/session_operations.py)。取消请求与预检都必须保持零 SQL。原问答流自己的保存、清理和 L2.3 结算可独立使用数据库。
+**迟到的请求。** 若校验后才注销，响应可沿用本次已验证的来源。若请求到达前已注销，浏览器可能读不到无操作响应。[Widget](../../frontend/src/widget/composables/use-widget-chat.ts) 以原 SSE 终态为准。仅当请求轮次、生成 ID 都未变且仍等待取消时，才提示取消失败并恢复原阶段。完成、出错、开始新会话或新回答后忽略旧异常，不重试。保持[管理端原会话校验](../../backend/app/services/chat/session_operations.py)。取消 POST 与预检均为零 SQL，原流保存、清理和 L2.3 结算仍可独立访问数据库。
 
-**取消与关流。** 收到生成 ID 前客户端只能中断本地请求。注册后在上下文准备、检索、快照保存和回答阶段之间检查停止信号，已开始的向量存储线程按仓库约定等它收尾。主回答建连及每次读取同时等待本次 I/O 和同一个停止信号。取消时先取消并等待读取任务退出，再由 Provider 上下文关流，回收信号等待任务。避免对同一连接同时调用手动关闭和上下文关闭。
+**取消与关流。** 收到生成 ID 前客户端只能中断本地请求。注册后在上下文准备、检索、快照保存和回答阶段之间检查停止信号，已开始的向量存储线程按仓库约定等它收尾。[编排](../../backend/app/services/chat/chat_orchestrator.py) 先进入流管理上下文并启动一次停止监听，再发起可中断的建连。内部的 `AsyncExitStack` 在建连成功时登记退出回调，即使此刻同时取消也能关流。每次读取复用该监听。取消时先中断并回收在途 I/O，再将原始退出异常传给 Provider 上下文，最后回收监听。避免手动重复关流，清理错误不得覆盖原本的取消或断连。
 
 FastAPI 断连时可能在每个等待点重复取消。仅在回收子任务、关流和保存部分内容时保护清理，不保护模型请求。普通模式只保存已发出的增量，主动停止时只发一次 `cancelled`，其 `delta` 为空。断连时释放注册项和租约，继续抛出 `CancelledError`，不写 SSE。L2.2 高审核须在同一出口丢弃未经批准的内容。L2.3 在 Provider 内部按原调用 ID 收尾，已发送但用量未知仍保留预留。停止读取不能证明供应商已停止计费。
 
-**验收。** 统计取消和预检实际执行的 SQL。覆盖跨域成功与失败响应、错误来源、改域名、跨项目/Widget/管理端隔离、最后一次提问后停止、暂停后停止、重复取消。分别阻塞建连、首块和块间读取，不向上游补发下一块，检查连接只关一次、无遗留注册项或租约。模拟真实 ASGI 断连并检查不写终态。Widget 另验新会话不受旧流影响，收起面板沿用现有行为。
+**验收。** 统计取消和预检实际执行的 SQL。覆盖跨域成功与失败响应、错误来源、改域名、跨项目/Widget/管理端隔离、最后一次提问后停止、暂停后停止、重复取消，以及限流等待前后注销的两种时序。分别阻塞建连、首块和块间读取，不向上游补发下一块，检查连接只关一次、无遗留注册项或租约。模拟 ASGI 断连并检查不写终态。Widget 验证回答已完成但流尚未关闭、用户已切换会话时，迟到的取消异常都不会覆盖当前状态。收起面板沿用现有行为。
 
 ## 执行与验收清单
 
@@ -230,7 +238,7 @@ FastAPI 断连时可能在每个等待点重复取消。仅在回收子任务、
 
 | 工作目录 | 适用单元 | 已有检查 |
 | --- | --- | --- |
-| `backend/` | L2.1 | `uv run pytest -m "not live" tests/unit/test_rate_limit.py tests/integration/test_database.py tests/integration/test_api.py` |
+| `backend/` | L2.1 | `uv run pytest -m "not live" tests/unit/test_rate_limit.py tests/integration/test_database.py tests/integration/test_api.py tests/integration/test_visitor_quota.py tests/integration/test_chat_pipeline.py` |
 | `backend/` | L2.2 | `uv run pytest -m "not live" tests/unit/test_chat.py tests/unit/test_search.py tests/integration/test_chat_pipeline.py tests/integration/test_provider_contracts.py` |
 | `backend/` | L2.3 | `uv run pytest -m "not live" tests/integration/test_database.py tests/integration/test_provider_contracts.py tests/integration/test_chat_pipeline.py tests/integration/test_api.py` |
 | `backend/` | L2.4 | `uv run pytest -m "not live" tests/integration/test_api.py tests/integration/test_chat_pipeline.py tests/integration/test_visitor_quota.py tests/integration/test_provider_contracts.py tests/unit/test_chat.py tests/unit/test_request_logging.py tests/unit/test_rate_limit.py` |
