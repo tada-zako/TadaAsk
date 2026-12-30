@@ -2,9 +2,9 @@ import asyncio
 import time
 import uuid
 from collections.abc import Awaitable
-from contextlib import AsyncExitStack
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Self
 
 from anyio import CancelScope
 from loguru import logger
@@ -58,20 +58,31 @@ SESSION_TITLE_MAX_CHARS = 50
 SESSION_TITLE_FALLBACK = "New chat"
 
 
-class _ProviderStream(AsyncExitStack):
+class _ProviderStream:
     """为建连和逐块读取复用同一个停止信号，由 Provider 的上下文统一关流"""
 
     def __init__(self, cancel_event: asyncio.Event):
-        super().__init__()
-        self.stopped = asyncio.create_task(cancel_event.wait())
+        self._cancel_event = cancel_event
+        self._stack = AsyncExitStack()
+
+    async def __aenter__(self) -> Self:
+        await self._stack.__aenter__()
+        self._stopped = asyncio.create_task(self._cancel_event.wait())
+        return self
+
+    async def open(
+        self, upstream: AbstractAsyncContextManager[StreamedResponse]
+    ) -> StreamedResponse:
+        # 建连任务先登记退出回调，避免建连成功与取消同时发生时遗漏关流
+        return await self.wait_for(self._stack.enter_async_context(upstream))
 
     async def wait_for[T](self, operation: Awaitable[T]) -> T:
         pending = asyncio.ensure_future(operation)
         try:
             await asyncio.wait(
-                (pending, self.stopped), return_when=asyncio.FIRST_COMPLETED
+                (pending, self._stopped), return_when=asyncio.FIRST_COMPLETED
             )
-            if self.stopped.done():
+            if self._stopped.done():
                 raise GenerationStopped
         except BaseException:
             # FastAPI 断连会在每个等待点再次取消，必须让 SDK 完成读取任务的 finally
@@ -83,9 +94,9 @@ class _ProviderStream(AsyncExitStack):
 
     async def __aexit__(self, exc_type, exc, traceback):
         with CancelScope(shield=True):
-            self.stopped.cancel()
+            self._stopped.cancel()
             try:
-                return await super().__aexit__(exc_type, exc, traceback)
+                return await self._stack.__aexit__(exc_type, exc, traceback)
             except Exception as close_error:
                 if not isinstance(
                     exc, (GenerationStopped, asyncio.CancelledError, GeneratorExit)
@@ -97,7 +108,7 @@ class _ProviderStream(AsyncExitStack):
                 )
                 return False
             finally:
-                await asyncio.gather(self.stopped, return_exceptions=True)
+                await asyncio.gather(self._stopped, return_exceptions=True)
 
 
 @dataclass
@@ -659,18 +670,17 @@ class ChatOrchestratorService:
                 token_budget=token_budget,
             )
 
-            # 3. 先登记关流责任，即使建连与取消同时完成也由 Provider 上下文统一关流
-            async with _ProviderStream(generation.cancel_event) as stack:
-                upstream = completer.stream_chat(
-                    messages=context, model_settings=model_settings
-                )
-                stream_response = await stack.wait_for(
-                    stack.enter_async_context(upstream)
+            # 3. 建连和每次读取都响应主动停止
+            async with _ProviderStream(generation.cancel_event) as stream:
+                stream_response = await stream.open(
+                    completer.stream_chat(
+                        messages=context, model_settings=model_settings
+                    )
                 )
                 chunks = aiter(stream_response)
                 while True:
                     generation.check_cancelled()
-                    chunk = await stack.wait_for(anext(chunks, None))
+                    chunk = await stream.wait_for(anext(chunks, None))
                     generation.check_cancelled()
                     if chunk is None:
                         break
