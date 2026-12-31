@@ -226,7 +226,9 @@ Cancel API 执行独立分钟限流，无快照时只按 IP 计数
 
 **迟到的请求。** 若校验后才注销，响应可沿用本次已验证的来源。若请求到达前已注销，浏览器可能读不到无操作响应。[Widget](../../frontend/src/widget/composables/use-widget-chat.ts) 以原 SSE 终态为准。仅当请求轮次、生成 ID 都未变且仍等待取消时，才提示取消失败并恢复原阶段。完成、出错、开始新会话或新回答后忽略旧异常，不重试。保持[管理端原会话校验](../../backend/app/services/chat/session_operations.py)。取消 POST 与预检均为零 SQL，原流保存、清理和 L2.3 结算仍可独立访问数据库。
 
-**取消与关流。** 收到生成 ID 前客户端只能中断本地请求。注册后在上下文准备、检索、快照保存和回答阶段之间检查停止信号，已开始的向量存储线程按仓库约定等它收尾。[编排](../../backend/app/services/chat/chat_orchestrator.py) 先进入流管理上下文并启动一次停止监听，再发起可中断的建连。内部的 `AsyncExitStack` 在建连成功时登记退出回调，即使此刻同时取消也能关流。每次读取复用该监听。取消时先中断并回收在途 I/O，再将原始退出异常传给 Provider 上下文，最后回收监听。避免手动重复关流，清理错误不得覆盖原本的取消或断连。
+**取消与关流。** 收到生成 ID 前客户端只能中断本地请求。注册后，[聊天编排](../../backend/app/services/chat/chat_orchestrator.py) 在上下文准备、检索、快照保存和回答阶段之间检查停止信号，已开始的向量存储线程按仓库约定等它收尾。编排层统计已发出的字符数，退出流管理上下文后再次检查取消，再决定消息写回和 SSE 终态。
+
+[ProviderStreamManager](../../backend/app/services/chat/provider_stream_manager.py) 接收当前生成任务，为建连和逐块读取共用一个停止监听。`open()` 在建连前检查取消，通过 `AsyncExitStack` 在建连成功时登记退出回调，返回 Provider 的原始 `StreamedResponse`。`iter_text(response)` 在每次 `anext()` 前后检查取消。两个方法都通过 `_wait_for()` 同时等待上游操作和停止信号，上游不返回数据时也能停止。取消时先中断并回收在途 I/O，再把原始退出异常传给 Provider 上下文，最后回收监听。避免手动重复关流，清理错误不得覆盖原本的取消或断连。
 
 FastAPI 断连时可能在每个等待点重复取消。仅在回收子任务、关流和保存部分内容时保护清理，不保护模型请求。普通模式只保存已发出的增量，主动停止时只发一次 `cancelled`，其 `delta` 为空。断连时释放注册项和租约，继续抛出 `CancelledError`，不写 SSE。L2.2 高审核须在同一出口丢弃未经批准的内容。L2.3 在 Provider 内部按原调用 ID 收尾，已发送但用量未知仍保留预留。停止读取不能证明供应商已停止计费。
 

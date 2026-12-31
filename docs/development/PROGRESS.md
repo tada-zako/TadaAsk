@@ -17,13 +17,14 @@
 | [L2.1 访客准入](PLAN.md#l21) | 已完成 | `bc1a35ba` 准入与迁移，`0ba223ad` 数据访问分层 |
 | [L2.2 输入输出与审核](PLAN.md#l22) | 待执行 | 最终请求参数、实际引用与快照、超限和流末拒答在前后端与后续历史中的表现 |
 | [L2.3 金额预算](PLAN.md#l23) | 待执行 | 费率核对日期、第二次迁移、三类调用方的出站计数、并发预留及异常结算对账 |
-| [L2.4 交互与回归](PLAN.md#l24) | 部分提前完成 | `ea1810e9` 只使用活跃快照并隔离迟到响应，`83219d45` 封装上游连接与取消监听。待完成审核及预算的 SSE 终态、Widget 提示及整体验收 |
+| [L2.4 交互与回归](PLAN.md#l24) | 部分提前完成 | `ea1810e9` 只使用活跃快照并隔离迟到响应。上游建连、逐块读取与取消监听已提取至 [ProviderStreamManager](../../backend/app/services/chat/provider_stream_manager.py)。待完成审核及预算的 SSE 终态、Widget 提示及整体验收 |
 
 ## L2.1 架构整理与取消回归
 
 - `0ba223ad` 将部署归属与启用状态查询移入 [ProjectCRUD](../../backend/app/crud/project.py)。[日计数服务](../../backend/app/services/visitor_quota.py) 持有会话和短事务，[VisitorQuotaCRUD](../../backend/app/crud/visitor_quota.py) 负责 SQLite 写锁、条件递增与过期清理。临时库监听确认先取得写锁再读取时钟，单次 UPSERT 后提交才放行，超限回滚，首笔成功后另开事务清理。迁移头未变。根目录 [AGENTS.md](../../AGENTS.md) 补入一条分层原则。
 - `ea1810e9` 简化 `c77ba766`。提问由 [Widget 中间件](../../backend/app/api/visitor/widget_cors.py) 读取一次当前部署配置，取消和预检只看活跃快照，实际请求通过 `request.state` 复用验证结果。限流等待后[注册表](../../backend/app/services/chat/generation_registry.py) 复核任务和归属。注销后不再缓存来源。限流期间注销仍可跨域读到 `cancelled=false`，请求到达前就已注销则无允许跨域的响应头。[Widget](../../frontend/src/widget/composables/use-widget-chat.ts) 忽略已完成或已切换会话的取消异常。
-- `83219d45` 调整 `5f1ed73b` 的[上游流管理](../../backend/app/services/chat/chat_orchestrator.py)。用组合封装退出栈，进入清理范围后再建连。保留建连、首块及块间的即时停止和 AnyIO 清理保护。曾用本地 OpenAI SDK 模拟传输复现 ASGI 断连时二次取消打断关流，因此回收和关流仍需保护。主动停止与断连测试均只关闭一次并释放注册项和租约。另用隔离上下文核对主动停止、断连及普通异常均传到退出回调，未遗留等待任务。
+- `83219d45` 将 `5f1ed73b` 的上游流管理改为组合退出栈，进入清理范围后再建连。曾用本地 OpenAI SDK 模拟传输复现 ASGI 断连时二次取消打断关流，因此回收和关流仍需 AnyIO 清理保护。主动停止与断连测试均只关闭一次并释放注册项和租约。另用隔离上下文核对主动停止、断连及普通异常均传到退出回调，未遗留等待任务。
+- 后续将流管理器从[聊天编排](../../backend/app/services/chat/chat_orchestrator.py)提取到 [provider_stream_manager.py](../../backend/app/services/chat/provider_stream_manager.py)。`open()` 返回原始响应流，`iter_text()` 封装逐块读取和读取前后的取消检查，建连与读取共用一个停止监听。已发送字符计数、关流后的取消检查、部分回答写回与 SSE 终态仍由编排负责。未进入 L2.2。
 
 ### 本轮验证
 
@@ -34,6 +35,7 @@
 | 持久化分层 | [L2.1 测试命令](PLAN.md#执行与验收清单) | 18 项通过 |
 | 取消及来源 | L2.4 后端清单中的访客准入、聊天管线、限流、请求日志和聊天单测 | 29 项通过，SQLAlchemy 监听确认取消 POST 与 OPTIONS 均为零 SQL |
 | 上游流封装 | L2.4 后端清单加 `tests/integration/test_database.py` | 8 个文件，39 项通过 |
+| 提取流管理器 | `tests/unit/test_chat.py`、`tests/integration/test_chat_pipeline.py`、`tests/integration/test_visitor_quota.py`、`tests/integration/test_provider_contracts.py` | 26 项通过，覆盖建连、首块与块间取消、断连关流、部分回答写回及正常完成 |
 | Widget | `pnpm test:run tests/unit/widget tests/integration/widget tests/unit/shared/sse.test.ts` | 4 个文件，14 项通过，含回答完成及切换会话后的迟到取消异常 |
 
 在 `frontend/` 执行 `pnpm typecheck` 和 `pnpm build:widget` 均通过。构建仍提示主包 717.29 kB，gzip 后 242.74 kB。隔离的本地 API 只提供 OpenAPI，执行 `pnpm update-api` 后生成文件无差异。未调用真实模型，未验证公网代理、真实浏览器部署或供应商停止计费的时点。
