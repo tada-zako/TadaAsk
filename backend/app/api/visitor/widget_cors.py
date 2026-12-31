@@ -17,8 +17,8 @@ class WidgetScopedCORSMiddleware:
     """为访客提问、取消及预检统一校验来源，校验结果仅在本次请求内有效"""
 
     _path_pattern = re.compile(
-        r"^/visitor/project/(?P<project_uid>[^/]+)/widget/"
-        r"(?P<widget_uid>[^/]+)/(?:chat/stream|generation/(?P<generation_uid>[^/]+)/cancel)/?$"
+        r"^/visitor/project/(?P<project_uid>[^/]+)/widget/(?P<widget_uid>[^/]+)/"
+        r"(?:chat/stream|generation/(?P<generation_uid>[^/]+)/cancel)/?$"
     )
 
     def __init__(
@@ -33,33 +33,36 @@ class WidgetScopedCORSMiddleware:
         self.generation_registry = generation_registry
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not (
-            match := self._path_pattern.match(scope["path"])
-        ):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        match = self._path_pattern.match(scope["path"])
+        if not match:
             await self.app(scope, receive, send)
             return
 
         headers = Headers(scope=scope)
+        method = scope["method"]
         origin = headers.get("origin")
-        preflight = (
-            scope["method"] == "OPTIONS" and "access-control-request-method" in headers
-        )
-        if scope["method"] != "POST" and not preflight:
+        preflight = method == "OPTIONS" and "access-control-request-method" in headers
+        if method != "POST" and not preflight:
             await self.app(scope, receive, send)
             return
 
         try:
             visitor = await self._resolve_scope(match, origin)
         except HTTPException as exc:
-            if not preflight:
+            if preflight:
+                response = self._preflight_response(headers, allowed=False)
+            else:
                 response = JSONResponse(
                     {"detail": exc.detail},
                     status_code=exc.status_code,
                     headers={"Vary": "Origin"},
                 )
-                await response(scope, receive, send)
-                return
-            visitor = None
+            await response(scope, receive, send)
+            return
 
         if preflight:
             response = self._preflight_response(headers, allowed=visitor is not None)
@@ -111,7 +114,12 @@ class WidgetScopedCORSMiddleware:
                 raise HTTPException(404, "Project widget not found")
             if not widget.is_enabled:
                 raise HTTPException(403, "Project widget is disabled")
-            visitor = VisitorScope(project_uid, widget_uid, widget.site_origin)
+
+            visitor = VisitorScope(
+                project_uid=project_uid,
+                widget_uid=widget_uid,
+                origin=widget.site_origin,
+            )
             logger.bind(
                 event="security.widget_origin.checked",
                 project_uid=project_uid,
